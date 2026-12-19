@@ -21,6 +21,8 @@ Ask Claude explicitly, for example:
 
 `report_papercut` accepts a tool name (or `general`, up to 120 characters), a category (`failure`, `inefficiency`, `confusing`, `missing`, or `other`), a summary (up to 200 characters), and optional details (up to 4,000 characters). A successful call returns a `PC-…` receipt. Use synthetic examples or summarize the problem; don't paste tokens, credentials, private paths, prompts, or raw tool output. Report text isn't automatically redacted.
 
+Clients that display MCP server instructions also receive guidance on when to file, what to omit, and how to return the receipt.
+
 ## Open the local dashboard
 
 ```sh

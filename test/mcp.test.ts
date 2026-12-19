@@ -138,6 +138,28 @@ test('MCP persists valid reports and returns only their IDs', async t => {
   }
 });
 
+test('MCP returns standard initialize instructions for every supported protocol version', async t => {
+  const seen: string[] = [];
+  for (const version of ['2025-11-25', '2025-06-18']) {
+    const dir = await temporaryDir(t);
+    const replies = await exchange(dir, ...[initialize(version), initialized, request(2, 'tools/list')].map(line));
+    assert.equal(replies[0].result.protocolVersion, version);
+    const { instructions } = replies[0].result;
+    assert.equal(typeof instructions, 'string');
+    assert.match(instructions, /explicitly asks/i);
+    assert.match(instructions, /once per request/i);
+    assert.match(instructions, /do not file reports automatically/i);
+    assert.match(instructions, /private paths/i);
+    assert.match(instructions, /request IDs/i);
+    assert.match(instructions, /PC-/);
+    seen.push(instructions);
+    assert.equal(replies[1].result.tools[0].name, 'report_papercut');
+    assert.match(replies[1].result.tools[0].description, /only when the user explicitly asks/i);
+    await assert.rejects(access(join(dir, 'reports.sqlite')), { code: 'ENOENT' });
+  }
+  assert.equal(seen[0], seen[1]);
+});
+
 test('MCP returns a generic error instead of exposing storage paths or input on failure', async t => {
   const dir = await temporaryDir(t);
   const blockedDir = join(dir, 'private-example-path');

@@ -3,6 +3,11 @@ import { kinds, openStore, type Kind, type Store } from './store.ts';
 
 const protocolVersions = ['2025-11-25', '2025-06-18'];
 const fields = { tool: 120, summary: 200, details: 4000 } as const;
+const instructions = [
+  'Call report_papercut only when the user explicitly asks to record a report, once per request. Do not file reports automatically on tool failures or normal completions.',
+  'Include only the facts needed to describe the issue. Omit credentials, personal information, private paths, request IDs, and raw inputs, outputs, or logs.',
+  'Return the PC-... receipt ID from the tool response to the user.',
+].join(' ');
 const tool = {
   name: 'report_papercut',
   description: 'Record tool friction locally and receive a report ID. Use only when the user explicitly asks to record a report. Include only facts needed to describe the issue. Omit credentials, personal information, and raw inputs, outputs, or logs.',
@@ -64,7 +69,7 @@ function dispatch(message: unknown) {
     }
     const protocolVersion = protocolVersions.includes(params.protocolVersion) ? params.protocolVersion : protocolVersions[0];
     state = 'initializing';
-    return rpcResult(id, { protocolVersion, capabilities: { tools: {} }, serverInfo: { name: pkg.name, version: pkg.version } });
+    return rpcResult(id, { protocolVersion, capabilities: { tools: {} }, serverInfo: { name: pkg.name, version: pkg.version }, instructions });
   }
   if (state !== 'ready') return rpcError(id, -32000, 'Server is not initialized.');
   if (method === 'tools/list') return rpcResult(id, { tools: [tool] });
