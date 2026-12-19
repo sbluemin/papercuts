@@ -16,6 +16,10 @@ const uuidPattern = /^PC-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 export const isReportId = (value: string) => uuidPattern.test(value);
 export const isStatus = (value: unknown): value is Status => statuses.some(s => s === value);
 
+export function isKind(value: unknown): value is Kind {
+  return kinds.some(kind => kind === value);
+}
+
 export function openStore(dir = process.env.PAPERCUTS_DATA_DIR ?? join(homedir(), '.papercuts')) {
   if (!isAbsolute(dir)) throw new Error('PAPERCUTS_DATA_DIR must be an absolute path');
   mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -44,6 +48,9 @@ export function openStore(dir = process.env.PAPERCUTS_DATA_DIR ?? join(homedir()
   const order = 'ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?';
   const list = db.prepare(`SELECT ${columns} FROM reports ${order}`);
   const listByStatus = db.prepare(`SELECT ${columns} FROM reports WHERE status = ? ${order}`);
+  const listByKind = db.prepare(`SELECT ${columns} FROM reports WHERE kind = ? ${order}`);
+  const listByBoth = db.prepare(`SELECT ${columns} FROM reports WHERE status = ? AND kind = ? ${order}`);
+  const counts = db.prepare('SELECT status, kind, count(*) AS total FROM reports GROUP BY status, kind');
   const update = db.prepare('UPDATE reports SET status = ?, updated_at = ? WHERE id = ?');
   return {
     create(input: ReportInput): Report {
@@ -52,10 +59,17 @@ export function openStore(dir = process.env.PAPERCUTS_DATA_DIR ?? join(homedir()
       insert.run(report.id, report.tool, report.kind, report.summary, report.details, report.status, timestamp, timestamp);
       return report;
     },
-    list(limit = 50, offset = 0, status?: Status): ReportSummary[] {
+    list(limit = 50, offset = 0, status?: Status, kind?: Kind): ReportSummary[] {
       if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100 || !Number.isSafeInteger(offset) || offset < 0) throw new RangeError('Invalid report page');
       if (status !== undefined && !isStatus(status)) throw new TypeError('Invalid report status');
-      return (status === undefined ? list.all(limit, offset) : listByStatus.all(status, limit, offset)) as unknown as ReportSummary[];
+      if (kind !== undefined && !isKind(kind)) throw new TypeError('Invalid report kind');
+      if (status && kind) return listByBoth.all(status, kind, limit, offset) as ReportSummary[];
+      if (status) return listByStatus.all(status, limit, offset) as ReportSummary[];
+      if (kind) return listByKind.all(kind, limit, offset) as ReportSummary[];
+      return list.all(limit, offset) as ReportSummary[];
+    },
+    counts() {
+      return counts.all() as { status: Status; kind: Kind; total: number }[];
     },
     get(id: string): Report | undefined { return get.get(id) as Report | undefined; },
     setStatus(id: string, status: Status): boolean {

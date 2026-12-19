@@ -1,6 +1,6 @@
 // Papercuts local dashboard: a loopback-only, script-free web UI over the shared report store.
 //
-//   GET  /                      list (?status=new|reviewing|resolved, ?page=N)
+//   GET  /                      list (?status=…, ?kind=…, ?page=N)
 //   GET  /reports/<id>          detail + manual status change
 //   POST /reports/<id>/status   change status (same-origin form, CSRF token required)
 //   GET  /assets/dashboard.css  the only asset; nothing is loaded from other origins
@@ -12,7 +12,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import type { AddressInfo } from 'node:net';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { isReportId, isStatus, openStore, statuses, type Kind, type Report, type Status, type Store } from './store.ts';
+import { isKind, isReportId, isStatus, kinds, openStore, statuses, type Kind, type Report, type Status, type Store } from './store.ts';
 
 export const DEFAULT_PORT = 4317;
 export const PAGE_SIZE = 25;
@@ -21,7 +21,6 @@ const MAX_BODY = 1024;
 const MAX_DETAILS_SHOWN = 20_000;
 const HOST = '127.0.0.1';
 
-type Row = Omit<Report, 'details'>;
 export type DashboardOptions = {
   store: Store;
   /** TCP port on 127.0.0.1. 0 picks a free port; the real one is on the returned handle. */
@@ -45,17 +44,46 @@ const when = (iso: string) => {
   const d = new Date(iso);
   return Number.isNaN(d.getTime()) ? text(iso) : `<time datetime="${esc(d.toISOString())}">${esc(d.toISOString().slice(0, 16).replace('T', ' '))} UTC</time>`;
 };
-const label = <T extends string>(map: Record<T, string>, key: string): string => (Object.hasOwn(map, key) ? map[key as T] : text(key));
 
 // ---------- views ----------
 
-const listHref = (status: Status | null, page: number) => {
+type ListView = { status?: Status; kind?: Kind; page: number };
+
+function listQuery({ status, kind, page }: ListView): string {
   const q = new URLSearchParams();
   if (status) q.set('status', status);
+  if (kind) q.set('kind', kind);
   if (page > 1) q.set('page', String(page));
-  const s = q.toString();
-  return s ? `/?${s}` : '/';
+  return q.size ? `?${q}` : '';
+}
+
+const kindPaths: Record<Kind, string> = {
+  failure: 'M8 3h8l5 5v8l-5 5H8l-5-5V8z M9 9l6 6m0-6-6 6',
+  inefficiency: 'M5 3h14M5 21h14M7 3v3c0 3 3 4 5 6-2 2-5 3-5 6v3M17 3v3c0 3-3 4-5 6 2 2 5 3 5 6v3',
+  confusing: 'M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0 M9.5 9a2.5 2.5 0 1 1 4 2c-1 .75-1.5 1-1.5 2.25 M12 16.5v.1',
+  missing: 'M9 4H6a2 2 0 0 0-2 2v3m0 6v3a2 2 0 0 0 2 2h3m6 0h3a2 2 0 0 0 2-2v-3m0-6V6a2 2 0 0 0-2-2h-3 M9 12h6',
+  other: 'M5 11h1v1H5z M11.5 11h1v1h-1z M18 11h1v1h-1z',
 };
+
+function kindMark(kind: Kind): string {
+  if (!isKind(kind)) return text(kind);
+  return `<span class="kind" data-kind="${kind}"><svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24"><path d="${kindPaths[kind]}"/></svg>${kindLabel[kind]}</span>`;
+}
+
+function filters({ status, kind }: ListView, counts: ReturnType<Store['counts']>): string {
+  // Each link counts all pages matching the other filter plus the proposed choice.
+  const choice = (s: Status | undefined, k: Kind | undefined, title: string) => {
+    const current = s === status && k === kind;
+    const total = counts.reduce((sum, row) =>
+      (!s || row.status === s) && (!k || row.kind === k) ? sum + row.total : sum, 0);
+    return `<li><a href="/${esc(listQuery({ status: s, kind: k, page: 1 }))}"${current ? ' aria-current="page"' : ''}>${title} <span class="count">${total}</span></a></li>`;
+  };
+  const byStatus = [undefined, ...statuses].map(s => choice(s, kind, s ? statusLabel[s] : 'All')).join('');
+  const byKind = [undefined, ...kinds].map(k => choice(status, k, k ? kindMark(k) : 'All kinds')).join('');
+  return `<div class="list-head"><h1 class="page-title">Reports</h1>
+<nav class="filter" aria-label="Filter by status"><ul>${byStatus}</ul></nav></div>
+<nav class="filter kinds" aria-label="Filter by kind"><ul>${byKind}</ul></nav>`;
+}
 
 function shell(title: string, body: string, dataLabel: string): string {
   return `<!doctype html>
@@ -89,31 +117,37 @@ function notice(title: string, message: string, dataLabel: string, action = '<a 
   return shell(title, `<section class="notice"><h1>${text(title)}</h1><p>${text(message)}</p><p>${action}</p></section>`, dataLabel);
 }
 
-function renderList(rows: Row[], status: Status | null, page: number, hasMore: boolean, dataLabel: string): string {
-  const tabs = [null, ...statuses].map(s => {
-    const current = s === status;
-    return `<li><a href="${esc(listHref(s, 1))}"${current ? ' aria-current="page"' : ''}>${s ? statusLabel[s] : 'All'}</a></li>`;
-  }).join('');
+function renderList(store: Store, view: ListView, dataLabel: string): string {
+  const { status, kind, page } = view;
+  const rows = store.list(PAGE_SIZE + 1, (page - 1) * PAGE_SIZE, status, kind);
+  const hasMore = rows.length > PAGE_SIZE && page < MAX_PAGE;
+  const query = esc(listQuery(view));
   let content: string;
   if (rows.length === 0) {
-    content = status || page > 1
-      ? `<div class="empty"><h2>${status ? `No ${esc(statusLabel[status].toLowerCase())} reports${page > 1 ? ' on this page' : ''}` : 'Nothing on this page'}</h2><p>${status ? 'Reports move here when you change their status.' : 'This page is past the last report.'}</p><p class="actions"><a class="button" href="/">Show all reports</a></p></div>`
-      : `<div class="empty"><h2>No reports yet</h2><p>Reports show up here after a tool call to <code>report_papercut</code>. In Claude Code, ask Claude to report a papercut when a tool gets in your way, then reload this page.</p></div>`;
+    if (page === 1 && !status && !kind) {
+      content = `<div class="empty"><h2>No reports yet</h2><p>Reports show up here after a tool call to <code>report_papercut</code>. In Claude Code, ask Claude to report a papercut when a tool gets in your way, then reload this page.</p></div>`;
+    } else {
+      const title = page > 1 ? 'Nothing on this page' : status && !kind ? `No ${statusLabel[status].toLowerCase()} reports` : 'No matching reports';
+      const hint = page > 1 ? 'This page is past the last report.' : 'Try another kind or status.';
+      content = `<div class="empty"><h2>${title}</h2><p>${hint}</p><p class="actions"><a class="button" href="/">Show all reports</a></p></div>`;
+    }
   } else {
-    content = `<ol class="reports">${rows.map(r => {
+    content = `<ol class="reports">${rows.slice(0, PAGE_SIZE).map(r => {
       const st: Status = isStatus(r.status) ? r.status : 'new';
       const summary = text(r.summary);
-      const head = isReportId(r.id) ? `<a href="/reports/${esc(encodeURIComponent(r.id))}">${summary}</a>` : summary;
-      return `<li class="report stitched" data-status="${st}"><h2 class="summary">${head}</h2><p class="state badge" data-status="${st}">${esc(statusLabel[st])}</p><p class="meta"><span class="tool">${text(r.tool)}</span><span>${label(kindLabel, r.kind)}</span>${when(r.created_at)}</p><span class="id">${text(r.id.slice(0, 11))}</span></li>`;
+      const head = isReportId(r.id) ? `<a href="/reports/${esc(encodeURIComponent(r.id))}${query}">${summary}</a>` : summary;
+      return `<li class="report stitched" data-status="${st}"><h2 class="summary">${head}</h2><p class="state badge" data-status="${st}">${esc(statusLabel[st])}</p><p class="meta">${kindMark(r.kind)}<span class="tool">${text(r.tool)}</span>${when(r.created_at)}</p><span class="id">${text(r.id.slice(0, 11))}</span></li>`;
     }).join('')}</ol>`;
   }
+  const pageHref = (n: number) => '/' + esc(listQuery({ ...view, page: n }));
   const pager = page > 1 || hasMore
-    ? `<nav class="pager" aria-label="Pages">${page > 1 ? `<a href="${esc(listHref(status, page - 1))}" rel="prev">Newer</a>` : '<span></span>'}<span class="page-num">Page ${page}</span>${hasMore ? `<a href="${esc(listHref(status, page + 1))}" rel="next">Older</a>` : '<span></span>'}</nav>`
+    ? `<nav class="pager" aria-label="Pages">${page > 1 ? `<a href="${pageHref(page - 1)}" rel="prev">Newer</a>` : '<span></span>'}<span class="page-num">Page ${page}</span>${hasMore ? `<a href="${pageHref(page + 1)}" rel="next">Older</a>` : '<span></span>'}</nav>`
     : '';
-  return shell('Papercuts reports', `<div class="list-head"><h1 class="page-title">Reports</h1><nav class="filter" aria-label="Filter by status"><ul>${tabs}</ul></nav></div>${content}${pager}`, dataLabel);
+  return shell('Papercuts reports', filters(view, store.counts()) + content + pager, dataLabel);
 }
 
-function renderDetail(r: Report, csrf: string, saved: Status | null, dataLabel: string): string {
+function renderDetail(r: Report, csrf: string, saved: Status | null, dataLabel: string, query: string): string {
+  const suffix = esc(query);
   const st: Status = isStatus(r.status) ? r.status : 'new';
   const shown = r.details === null ? null : clean(r.details);
   const details = shown === null || shown.trim() === ''
@@ -122,16 +156,16 @@ function renderDetail(r: Report, csrf: string, saved: Status | null, dataLabel: 
   const buttons = statuses.map(s => s === st
     ? `<button type="button" disabled aria-current="true" class="status-current" data-status="${s}">${esc(statusLabel[s])}</button>`
     : `<button type="submit" name="status" value="${s}" data-status="${s}">${s === 'resolved' ? 'Mark resolved' : s === 'reviewing' ? 'Start reviewing' : 'Reopen as new'}</button>`).join('');
-  const body = `<nav class="back" aria-label="Back"><a href="/">All reports</a></nav>
+  const body = `<nav class="back" aria-label="Back"><a href="/${suffix}">${query ? 'Back to reports' : 'All reports'}</a></nav>
 ${saved ? `<p class="banner" role="status" data-status="${saved}">Status changed to ${esc(statusLabel[saved])}.</p>` : ''}
 <article>
 <header class="detail-head">
 <h1>${text(r.summary)}</h1>
-<p class="meta"><span class="tool"><span class="sr-only">Tool </span>${text(r.tool)}</span><span><span class="sr-only">Kind </span>${label(kindLabel, r.kind)}</span><span><span class="sr-only">Reported </span>${when(r.created_at)}</span></p>
+<p class="meta"><span class="sr-only">Kind </span>${kindMark(r.kind)}<span class="tool"><span class="sr-only">Tool </span>${text(r.tool)}</span><span><span class="sr-only">Reported </span>${when(r.created_at)}</span></p>
 </header>
 <section class="status-bar" aria-labelledby="status-h">
 <h2 id="status-h" class="bar-label">Status</h2>
-<form method="post" action="/reports/${esc(encodeURIComponent(r.id))}/status" class="statuses"><input type="hidden" name="csrf" value="${esc(csrf)}">${buttons}</form>
+<form method="post" action="/reports/${esc(encodeURIComponent(r.id))}/status${suffix}" class="statuses"><input type="hidden" name="csrf" value="${esc(csrf)}">${buttons}</form>
 </section>
 <section class="detail-body" aria-labelledby="details-h">
 <h2 id="details-h" class="sr-only">Details</h2>
@@ -145,9 +179,9 @@ ${details}
   return shell(`${clean(r.summary).slice(0, 80)} (Papercuts)`, body, dataLabel);
 }
 
-const css = `:root{color-scheme:light dark;--bg:#fafaf9;--surface:#f2f2ef;--ink:#18181b;--muted:#5c5c66;--hairline:#e6e6e2;--hairline-strong:#c9c9c2;--status-new:#b42318;--status-reviewing:#9a5b00;--status-resolved:#18634b;--focus:#1d4ed8;
+const css = `:root{color-scheme:light dark;--bg:#fafaf9;--surface:#f2f2ef;--ink:#18181b;--muted:#5c5c66;--hairline:#e6e6e2;--hairline-strong:#c9c9c2;--status-new:var(--muted);--status-reviewing:#9a5b00;--status-resolved:#18634b;--focus:#1d4ed8;
 --sans:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif;--mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
-@media (prefers-color-scheme:dark){:root{--bg:#131315;--surface:#1c1c20;--ink:#ececef;--muted:#9898a3;--hairline:#27272c;--hairline-strong:#3d3d45;--status-new:#f97066;--status-reviewing:#eab308;--status-resolved:#34d399;--focus:#7aa2ff}}
+@media (prefers-color-scheme:dark){:root{--bg:#131315;--surface:#1c1c20;--ink:#ececef;--muted:#9898a3;--hairline:#27272c;--hairline-strong:#3d3d45;--status-new:var(--muted);--status-reviewing:#eab308;--status-resolved:#34d399;--focus:#7aa2ff}}
 *{box-sizing:border-box}
 html{-webkit-text-size-adjust:100%}
 body{margin:0;background:var(--bg);color:var(--ink);font:1rem/1.6 var(--sans);-webkit-font-smoothing:antialiased}
@@ -174,11 +208,28 @@ code{background:var(--surface);padding:.1em .35em;border-radius:4px}
 :is(.badge,.status-current,.banner)[data-status=resolved]::before{width:8px;height:2px;border-radius:1px;background:var(--tone)}
 .list-head{display:flex;flex-wrap:wrap;align-items:baseline;justify-content:space-between;gap:.75rem 1.5rem;padding-bottom:.25rem;border-bottom:1px solid var(--hairline)}
 .page-title{font-size:clamp(1.5rem,3vw,1.75rem);line-height:1.2;letter-spacing:-.028em;padding-bottom:.6rem}
+.kind{display:inline-flex;align-items:center;gap:.3rem;font-weight:600;color:var(--muted)}
+.kind svg{fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+[data-kind=failure]{color:#b42331}
+[data-kind=inefficiency]{color:#915608}
+[data-kind=confusing]{color:#6446ad}
+[data-kind=missing]{color:#126789}
+@media (prefers-color-scheme:dark){
+[data-kind=failure]{color:#ff928e}
+[data-kind=inefficiency]{color:#f1be73}
+[data-kind=confusing]{color:#bda5ff}
+[data-kind=missing]{color:#7cccf2}
+}
 .filter ul{list-style:none;margin:0;padding:0;display:flex;flex-wrap:wrap;gap:0 1.25rem}
-.filter a{position:relative;display:inline-flex;align-items:center;min-height:2.75rem;padding:.5rem 0;font-size:.9rem;color:var(--muted);text-decoration:none;transition:color .12s ease}
+.filter a{position:relative;gap:.35rem;display:inline-flex;align-items:center;min-height:2.75rem;padding:.5rem 0;font-size:.9rem;color:var(--muted);text-decoration:none;transition:color .12s ease}
 .filter a:hover{color:var(--ink)}
 .filter a[aria-current]{color:var(--ink);font-weight:600}
 .filter a[aria-current]::after{content:"";position:absolute;left:0;right:0;bottom:-.25rem;height:2px;background:var(--ink)}
+.count{font-size:.9em;font-weight:500;color:var(--muted);font-variant-numeric:tabular-nums}
+.kinds{border-bottom:1px solid var(--hairline);padding:.25rem 0}
+.kinds ul{justify-content:space-between;gap:0 .75rem}
+.kinds a{font-size:.85rem}
+.kinds a:hover .kind{text-decoration:underline;text-underline-offset:.22em}
 .reports{list-style:none;margin:0;padding:0}
 .report{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:baseline;gap:.3rem 1.25rem;padding:1.1rem 0}
 .report .id{justify-self:end;font-size:.75rem;color:var(--muted)}
@@ -186,7 +237,7 @@ code{background:var(--surface);padding:.1em .35em;border-radius:4px}
 .summary a{display:block;padding:.5rem 0 .2rem;margin:-.5rem 0 -.2rem;text-decoration:none}
 .summary a:hover{text-decoration:underline}
 .state{justify-self:end;margin:0;font-size:.82rem;font-weight:500;color:var(--tone);white-space:nowrap}
-.meta{margin:0;display:flex;flex-wrap:wrap;align-items:baseline;gap:.2rem 1.1rem;color:var(--muted);font-size:.84rem;line-height:1.45}
+.meta{margin:0;display:flex;flex-wrap:wrap;align-items:center;gap:.2rem 1.1rem;color:var(--muted);font-size:.84rem;line-height:1.45}
 .tool{color:var(--ink);font-weight:500;overflow-wrap:anywhere}
 .pager{display:flex;justify-content:space-between;align-items:center;gap:1rem;margin-top:1.75rem;font-size:.88rem;color:var(--muted)}
 .pager a{display:inline-flex;align-items:center;min-height:2.75rem;padding:.4rem .25rem;color:var(--ink);font-weight:500;text-decoration:none}
@@ -220,11 +271,17 @@ code{background:var(--surface);padding:.1em .35em;border-radius:4px}
 .facts dd{margin:0;color:var(--ink);overflow-wrap:anywhere}
 .foot{border-top:1px solid var(--hairline);padding:1.25rem 0 2.5rem;color:var(--muted);font-size:.78rem}
 .foot p{margin:0;overflow-wrap:anywhere}
+@media (max-width:43rem){
+.kinds ul{display:grid;grid-template-columns:repeat(3,auto)}
+.kinds a{flex-wrap:wrap;row-gap:0}
+}
 @media (max-width:34rem){
 .top{flex-direction:column;gap:.2rem;padding-bottom:.9rem}
 main{padding-top:.9rem;padding-bottom:2.5rem}
 .list-head{flex-direction:column;align-items:stretch;gap:.25rem}
 .page-title{padding-bottom:.25rem}
+.filter ul{justify-content:space-between;gap:0 .65rem}
+.filter a{font-size:.82rem}
 .report{padding:1rem 0}
 .report .state{grid-area:1/1;justify-self:start}
 .report .id{grid-area:1/2}
@@ -233,6 +290,9 @@ main{padding-top:.9rem;padding-bottom:2.5rem}
 .statuses{gap:.45rem}
 .statuses button{flex:1 1 auto}
 .facts{flex-direction:column;gap:.75rem}
+}
+@media (max-width:23rem){
+.kinds ul{grid-template-columns:repeat(2,auto);justify-content:start;column-gap:2rem}
 }
 @media (prefers-reduced-motion:reduce){*{transition:none!important}}
 `;
@@ -277,12 +337,6 @@ function sameToken(a: string, b: string): boolean {
   return x.length === y.length && timingSafeEqual(x, y);
 }
 
-/** One list page, newest first; the store filters by status in SQL. */
-function pageOf(store: Store, status: Status | null, page: number): { rows: Row[]; hasMore: boolean } {
-  const rows = store.list(PAGE_SIZE + 1, (page - 1) * PAGE_SIZE, status ?? undefined);
-  return { rows: rows.slice(0, PAGE_SIZE), hasMore: rows.length > PAGE_SIZE };
-}
-
 export async function startDashboard(options: DashboardOptions): Promise<Dashboard> {
   const { store } = options;
   const port = options.port ?? DEFAULT_PORT;
@@ -312,18 +366,20 @@ export async function startDashboard(options: DashboardOptions): Promise<Dashboa
       return send(req, res, 200, css, 'text/css; charset=utf-8', { 'Cache-Control': 'no-cache' });
     }
 
-    if (path === '/') {
-      if (method !== 'GET' && method !== 'HEAD') return fail(req, res, 405, 'Method not allowed', 'This address only supports reading.', { Allow: 'GET, HEAD' });
-      const statusParam = url.searchParams.get('status');
-      const pageParam = url.searchParams.get('page');
-      if (statusParam !== null && statusParam !== '' && !isStatus(statusParam)) return fail(req, res, 400, 'Unknown status', 'Filter by new, reviewing or resolved.');
-      if (pageParam !== null && !/^[1-9][0-9]{0,3}$/.test(pageParam)) return fail(req, res, 400, 'Unknown page', 'Page numbers start at 1.');
-      const status = statusParam && isStatus(statusParam) ? statusParam : null;
-      const page = pageParam ? Number(pageParam) : 1;
-      if (page > MAX_PAGE) return fail(req, res, 400, 'Unknown page', 'That page is out of range.');
-      const { rows, hasMore } = pageOf(store, status, page);
-      return send(req, res, 200, renderList(rows, status, page, hasMore && page < MAX_PAGE, dataLabel));
+    if (path === '/' && method !== 'GET' && method !== 'HEAD') {
+      return fail(req, res, 405, 'Method not allowed', 'This address only supports reading.', { Allow: 'GET, HEAD' });
     }
+
+    const status = url.searchParams.get('status') || undefined;
+    const kind = url.searchParams.get('kind') || undefined;
+    const pageParam = url.searchParams.get('page');
+    if (status !== undefined && !isStatus(status)) return fail(req, res, 400, 'Unknown status', 'Filter by new, reviewing or resolved.');
+    if (kind !== undefined && !isKind(kind)) return fail(req, res, 400, 'Unknown kind', `Filter by ${kinds.join(', ')}.`);
+    if (pageParam !== null && !/^[1-9][0-9]{0,3}$/.test(pageParam)) return fail(req, res, 400, 'Unknown page', 'Page numbers start at 1.');
+    const page = pageParam ? Number(pageParam) : 1;
+    if (page > MAX_PAGE) return fail(req, res, 400, 'Unknown page', 'That page is out of range.');
+    const view = { status, kind, page };
+    if (path === '/') return send(req, res, 200, renderList(store, view, dataLabel));
 
     if (reportMatch) {
       const [, id, action] = reportMatch;
@@ -333,7 +389,7 @@ export async function startDashboard(options: DashboardOptions): Promise<Dashboa
         const report = store.get(id);
         if (!report) return fail(req, res, 404, 'Report not found', 'No report has that ID. It may belong to a different database.');
         const savedParam = url.searchParams.get('saved');
-        return send(req, res, 200, renderDetail(report, csrf, savedParam && isStatus(savedParam) ? savedParam : null, dataLabel));
+        return send(req, res, 200, renderDetail(report, csrf, savedParam && isStatus(savedParam) ? savedParam : null, dataLabel, listQuery(view)));
       }
       if (method !== 'POST') return fail(req, res, 405, 'Method not allowed', 'Change a status from the report page.', { Allow: 'POST' });
       // Cross-site state change protection: same-origin Origin, Fetch Metadata, form content type, token.
@@ -352,7 +408,9 @@ export async function startDashboard(options: DashboardOptions): Promise<Dashboa
       const next = form.get('status');
       if (next === null || !isStatus(next)) return fail(req, res, 400, 'Unknown status', 'Choose new, reviewing or resolved.');
       if (!store.setStatus(id, next)) return fail(req, res, 404, 'Report not found', 'No report has that ID, so nothing was changed.');
-      res.writeHead(303, { ...securityHeaders, Location: `/reports/${encodeURIComponent(id)}?saved=${next}`, 'Content-Length': 0 });
+      const query = new URLSearchParams(listQuery(view));
+      query.set('saved', next);
+      res.writeHead(303, { ...securityHeaders, Location: `/reports/${encodeURIComponent(id)}?${query}`, 'Content-Length': 0 });
       return void res.end();
     }
 

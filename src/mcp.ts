@@ -1,5 +1,5 @@
 import pkg from '../package.json' with { type: 'json' };
-import { kinds, openStore, type Kind, type Store } from './store.ts';
+import { isKind, kinds, openStore, type Store } from './store.ts';
 
 const protocolVersions = ['2025-11-25', '2025-06-18'];
 const fields = { tool: 120, summary: 200, details: 4000 } as const;
@@ -31,10 +31,6 @@ const isObject = (value: unknown): value is Record<string, unknown> =>
 function cleanText(value: unknown, max: number): string | undefined {
   if (typeof value !== 'string' || [...value].length > max || !value.isWellFormed() || value.includes('\0')) return;
   return value.trim() || undefined;
-}
-
-function isKind(value: unknown): value is Kind {
-  return kinds.some(kind => kind === value);
 }
 
 const toolResult = (text: string, isError = false) => ({ content: [{ type: 'text', text }], isError });

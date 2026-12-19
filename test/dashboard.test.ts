@@ -131,7 +131,7 @@ describe('dashboard', () => {
   });
 
   it('rejects bad queries and unknown reports with friendly errors', async () => {
-    for (const q of ['?status=bogus', '?page=0', '?page=-1', '?page=abc', '?page=99999', '?page=1001']) {
+    for (const q of ['?kind=bogus', '?kind=constructor', '?status=bogus', '?page=0', '?page=-1', '?page=abc', '?page=99999', '?page=1001']) {
       assert.equal((await raw(`${base}/${q}`)).status, 400, q);
     }
     for (const path of ['/reports/PC-00000000-0000-0000-0000-000000000000', '/reports/not-an-id', '/reports/..%2f..%2fetc', '/reports/', '/nope', '/assets/../src/store.ts']) {
@@ -280,6 +280,38 @@ describe('dashboard', () => {
     } finally {
       await paged.close();
       bigStore.close();
+    }
+  });
+
+  it('combines kind and status before paging and counts matches across pages', async () => {
+    const reports = openStore(join(scratch, 'filters'));
+    for (let i = 0; i <= PAGE_SIZE; i++) {
+      reports.create({ tool: 't', kind: 'failure', summary: 'Matching report' });
+    }
+    const done = reports.create({ tool: 't', kind: 'failure', summary: 'Already resolved' });
+    reports.setStatus(done.id, 'resolved');
+    reports.create({ tool: 't', kind: 'other', summary: 'Different kind' });
+    const server = await startDashboard({ store: reports, port: 0 });
+    try {
+      const url = server.url + '?status=new&kind=failure';
+      const first = (await raw(url)).body;
+      assert.equal(first.match(/Matching report/g)?.length, PAGE_SIZE);
+      assert.doesNotMatch(first, /Already resolved|Different kind/);
+      assert.ok(first.includes('href="/?status=new&amp;kind=failure&amp;page=2" rel="next"'));
+      const second = (await raw(url + '&page=2')).body;
+      assert.equal(second.match(/Matching report/g)?.length, 1);
+      assert.ok(second.includes('href="/?status=new&amp;kind=failure" rel="prev"'));
+      assert.ok(second.includes('href="/?status=new&amp;kind=other"'));
+      assert.ok(second.includes('href="/?status=resolved&amp;kind=failure"'));
+      assert.ok(second.includes(`New <span class="count">${PAGE_SIZE + 1}</span>`));
+      assert.ok(second.includes(`Failure</span> <span class="count">${PAGE_SIZE + 1}</span>`));
+      assert.ok(second.includes('Resolved <span class="count">1</span>'));
+      assert.ok(second.includes('Other</span> <span class="count">1</span>'));
+      assert.match(second, /href="\/reports\/PC-[^"]+\?status=new&amp;kind=failure&amp;page=2"/);
+      assert.doesNotMatch(second, /rel="next"/);
+    } finally {
+      await server.close();
+      reports.close();
     }
   });
 

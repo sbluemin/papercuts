@@ -54,3 +54,44 @@ test('Chromium opens a report from the list and saves its status through the for
     persisted.close();
   }
 });
+
+test('kind and status counts follow the other filter through a status change', { timeout: 60_000 }, async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'papercuts-filters-'));
+  const store = openStore(dir);
+  t.after(() => {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  store.create({ tool: 'Search', kind: 'confusing', summary: 'Unclear order' });
+  store.create({ tool: 'Export', kind: 'failure', summary: 'Timeout' });
+  const done = store.create({ tool: 'Search', kind: 'confusing', summary: 'Unclear label' });
+  store.setStatus(done.id, 'resolved');
+  const dashboard = await startDashboard({ store, port: 0 });
+  t.after(() => dashboard.close());
+  const browser = await chromium.launch();
+  try {
+    const page = await browser.newPage({ javaScriptEnabled: false, colorScheme: 'dark', viewport: { width: 375, height: 800 } });
+    page.setDefaultTimeout(5_000);
+    const link = (name: string) => page.getByRole('link', { name, exact: true });
+    await page.goto(dashboard.url);
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 375);
+    await link('Confusing 2').click();
+    assert.equal(await page.locator('.report').count(), 2);
+    await link('New 1').click();
+    assert.deepEqual(await page.locator('.summary').allTextContents(), ['Unclear order']);
+    assert.equal(await link('Confusing 1').getAttribute('aria-current'), 'page');
+    await link('Unclear order').click();
+    assert.equal(await page.locator('.detail-head .kind').innerText(), 'Confusing');
+    await page.getByRole('button', { name: 'Start reviewing' }).click();
+    await page.getByRole('link', { name: /Back to reports/ }).click();
+    await page.waitForURL(dashboard.url + '?status=new&kind=confusing');
+    await page.getByRole('heading', { name: 'No matching reports' }).waitFor();
+    await link('Reviewing 1').click();
+    assert.equal(await page.locator('.summary').innerText(), 'Unclear order');
+    await link('All kinds 1').click();
+    await link('All 3').click();
+    await page.waitForURL(dashboard.url);
+  } finally {
+    await browser.close();
+  }
+});
