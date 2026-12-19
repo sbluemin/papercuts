@@ -138,3 +138,50 @@ test('a human can add, edit and clear feedback independently of the resolution',
     await browser.close();
   }
 });
+
+test('Chromium loads the dashboard favicons cleanly under CSP without external requests', { timeout: 60_000 }, async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'papercuts-favicon-'));
+  const store = openStore(dir);
+  t.after(() => {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const dashboard = await startDashboard({ store, port: 0 });
+  t.after(() => dashboard.close());
+  const browser = await chromium.launch();
+  try {
+    const page = await browser.newPage({ javaScriptEnabled: false });
+    page.setDefaultTimeout(5_000);
+    const errors: string[] = [];
+    page.on('console', msg => { if (msg.type() === 'error') errors.push(msg.text()); });
+    page.on('pageerror', err => errors.push(String(err)));
+    const seenUrls: string[] = [];
+    page.on('request', req => seenUrls.push(req.url()));
+
+    await page.goto(dashboard.url, { waitUntil: 'networkidle' });
+    const icons = await page.locator('link[rel="icon"]').evaluateAll(els =>
+      els.map(el => ({ href: el.getAttribute('href'), type: el.getAttribute('type'), sizes: el.getAttribute('sizes') })));
+    assert.deepEqual(icons, [
+      { href: '/favicon.ico', type: null, sizes: '32x32' },
+      { href: '/favicon.svg', type: 'image/svg+xml', sizes: null },
+    ]);
+
+    // Verify both icon endpoints decode as real images inside the page's CSP context.
+    for (const iconPath of ['/favicon.svg', '/favicon.ico']) {
+      const dims = await page.evaluate(async path => {
+        const img = new Image();
+        img.src = path;
+        await img.decode();
+        return { w: img.naturalWidth, h: img.naturalHeight };
+      }, iconPath);
+      assert.ok(dims.w > 0 && dims.h > 0, `${iconPath} should decode with non-zero dimensions`);
+    }
+
+    assert.deepEqual(errors, []);
+    for (const reqUrl of seenUrls) {
+      assert.ok(reqUrl.startsWith(dashboard.url), `unexpected external request: ${reqUrl}`);
+    }
+  } finally {
+    await browser.close();
+  }
+});

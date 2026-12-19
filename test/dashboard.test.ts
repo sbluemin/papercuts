@@ -100,11 +100,35 @@ describe('dashboard', () => {
     assert.ok(!Object.keys(res.headers).some(h => h.startsWith('access-control-')));
   });
 
-  it('serves the stylesheet and answers HEAD without a body', async () => {
+  it('serves the stylesheet, favicons, and answers HEAD without a body', async () => {
     const css = await raw(`${base}/assets/dashboard.css`);
     assert.equal(css.status, 200);
     assert.match(String(css.headers['content-type']), /^text\/css/);
     assert.ok(!/@import|url\(\s*['"]?https?:/.test(css.body));
+
+    const svg = await raw(`${base}/favicon.svg`);
+    assert.equal(svg.status, 200);
+    assert.match(String(svg.headers['content-type']), /^image\/svg\+xml/);
+    assert.equal(svg.headers['cache-control'], 'no-cache');
+    assert.match(svg.body, /^<svg\b[^>]*viewBox="0 0 32 32"/);
+    assert.equal((await raw(`${base}/favicon.svg`, { method: 'HEAD' })).body, '');
+    assert.equal((await raw(`${base}/favicon.svg`, { method: 'POST', headers: { origin } })).status, 405);
+    assert.equal((await raw(`${base}/favicon.svg`, { headers: { host: 'evil.example' } })).status, 403);
+
+    const ico = await fetch(`${base}/favicon.ico`);
+    assert.equal(ico.status, 200);
+    assert.equal(ico.headers.get('content-type'), 'image/x-icon');
+    const icoBytes = new Uint8Array(await ico.arrayBuffer());
+    assert.deepEqual([...icoBytes.slice(0, 4)], [0, 0, 1, 0]);
+    assert.equal((await raw(`${base}/favicon.ico`, { method: 'HEAD' })).body, '');
+    assert.equal((await raw(`${base}/favicon.ico`, { method: 'POST', headers: { origin } })).status, 405);
+    assert.equal((await raw(`${base}/favicon.ico`, { headers: { host: 'evil.example' } })).status, 403);
+
+    const html = (await raw(`${base}/`)).body;
+    assert.match(html, /<link rel="icon" href="\/favicon\.ico" sizes="32x32">/);
+    assert.match(html, /<link rel="icon" href="\/favicon\.svg" type="image\/svg\+xml">/);
+    assert.ok(!html.includes('href="data:,"'));
+
     const head = await raw(`${base}/`, { method: 'HEAD' });
     assert.equal(head.status, 200);
     assert.equal(head.body, '');
