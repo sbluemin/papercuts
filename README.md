@@ -25,17 +25,28 @@ Clients that display MCP server instructions also receive guidance on when to fi
 
 ## Open the local dashboard
 
-```sh
-git clone https://github.com/sbluemin/papercuts.git
-cd papercuts
-npm run dashboard
+The dashboard does not start automatically when you open Claude Code or file a report. After installing the plugin, start a new Claude Code session and run:
+
+```text
+/papercuts:dashboard
 ```
 
-Open **http://127.0.0.1:4317** (or the URL printed at startup). Browse the report list, open a receipt to see its details, and set its status to `new`, `reviewing`, or `resolved`. Changes persist after restart. Stop the server with Ctrl+C. The server listens only on loopback; it is not designed for shared, remote, or proxied access.
+This starts the local dashboard from the installed plugin (no `git clone` or `npm install` needed) and opens **http://127.0.0.1:4317** (or the URL printed when it starts). Browse the report list, open a receipt to see its details, and set its status to `new`, `reviewing`, or `resolved`. Changes persist after restart.
+
+Running the command again reopens the same dashboard. If a browser does not open, follow the printed URL on the machine running Claude Code. To use a different port, stop the running dashboard first and set `PAPERCUTS_PORT` before starting Claude Code (for example, `PAPERCUTS_PORT=4318 claude`).
+
+To stop the background dashboard server, run:
+
+```text
+/papercuts:dashboard-stop
+```
+
+The server listens only on loopback (`127.0.0.1`); it is not designed for shared, remote, or proxied access.
 
 ## Data and development
 
-- Both processes use `~/.papercuts/reports.sqlite` by default. To isolate a run, set `PAPERCUTS_DATA_DIR` to the same absolute path in the environments that launch Claude Code and the dashboard. Use a private directory outside the Git checkout. The SQLite file is local plaintext, so restrict who can access the directory and its backups.
-- Set `PAPERCUTS_PORT` before starting the dashboard to use a different port. The service does not need a GitHub token or a network connection after installation.
+- Both the MCP server and the dashboard use `~/.papercuts/reports.sqlite` by default. To isolate a run, set `PAPERCUTS_DATA_DIR` to the same absolute path in the environment that launches Claude Code (and the dashboard, if running it separately). Use a private directory outside the Git checkout. The SQLite file is local plaintext, so restrict who can access the directory and its backups.
+- The MCP server and dashboard run locally. Neither needs a GitHub token or an external network connection.
+- To run the dashboard directly from a source checkout during development, run `npm run dashboard` (with optional `PAPERCUTS_PORT` and `PAPERCUTS_DATA_DIR`) and stop it with Ctrl+C.
 - Run `npm test` for automated tests; no npm install or browser is required. To try the local plugin without installing it, run `claude --plugin-dir .` from the source checkout.
 - For the browser regression test, run `npm ci`, `npx playwright install --only-shell chromium` (add `--with-deps` on Linux if system libraries are missing), then `npm run test:browser`. CI runs it on Linux with synthetic data and a temporary loopback dashboard.
