@@ -1,5 +1,6 @@
 // Papercuts local dashboard: a loopback-only, script-free web UI over the shared report store.
 //
+//   POST /reports/<id>/note     edit the human note (same protections as status)
 //   GET  /                      list (?status=…, ?kind=…, ?page=N)
 //   GET  /reports/<id>          detail + manual status change
 //   POST /reports/<id>/status   change status (same-origin form, CSRF token required)
@@ -18,6 +19,7 @@ export const DEFAULT_PORT = 4317;
 export const PAGE_SIZE = 25;
 const MAX_PAGE = 1000;
 const MAX_BODY = 1024;
+const MAX_NOTE = 200;
 const MAX_DETAILS_SHOWN = 20_000;
 const HOST = '127.0.0.1';
 
@@ -146,18 +148,26 @@ function renderList(store: Store, view: ListView, dataLabel: string): string {
   return shell('Papercuts reports', filters(view, store.counts()) + content + pager, dataLabel);
 }
 
-function renderDetail(r: Report, csrf: string, saved: Status | null, dataLabel: string, query: string): string {
+function renderDetail(r: Report, csrf: string, saved: Status | 'note' | null, dataLabel: string, query: string): string {
   const suffix = esc(query);
   const st: Status = isStatus(r.status) ? r.status : 'new';
   const shown = r.details === null ? null : clean(r.details);
   const details = shown === null || shown.trim() === ''
     ? '<p class="none">No details were included with this report.</p>'
     : `<pre class="details">${esc(shown.slice(0, MAX_DETAILS_SHOWN))}</pre>${shown.length > MAX_DETAILS_SHOWN ? `<p class="note">Showing the first ${MAX_DETAILS_SHOWN.toLocaleString('en-US')} of ${shown.length.toLocaleString('en-US')} characters.</p>` : ''}`;
+  const record = r.cause === null ? '' : `<section class="resolution" aria-labelledby="resolution-h">
+<h2 id="resolution-h">Last recorded resolution</h2>
+<dl>
+<dt>Cause</dt><dd class="details">${text(r.cause)}</dd>
+<dt>Corrective action</dt><dd class="details">${text(r.resolution)}</dd>
+<dt>Recurrence prevention</dt><dd class="details">${text(r.prevention)}</dd>
+</dl>
+</section>`;
   const buttons = statuses.map(s => s === st
     ? `<button type="button" disabled aria-current="true" class="status-current" data-status="${s}">${esc(statusLabel[s])}</button>`
     : `<button type="submit" name="status" value="${s}" data-status="${s}">${s === 'resolved' ? 'Mark resolved' : s === 'reviewing' ? 'Start reviewing' : 'Reopen as new'}</button>`).join('');
   const body = `<nav class="back" aria-label="Back"><a href="/${suffix}">${query ? 'Back to reports' : 'All reports'}</a></nav>
-${saved ? `<p class="banner" role="status" data-status="${saved}">Status changed to ${esc(statusLabel[saved])}.</p>` : ''}
+${saved === 'note' ? `<p class="banner" role="status">${r.human_note ? 'Note saved.' : 'Note cleared.'}</p>` : saved ? `<p class="banner" role="status" data-status="${saved}">Status changed to ${esc(statusLabel[saved])}.</p>` : ''}
 <article>
 <header class="detail-head">
 <h1>${text(r.summary)}</h1>
@@ -171,6 +181,18 @@ ${saved ? `<p class="banner" role="status" data-status="${saved}">Status changed
 <h2 id="details-h" class="sr-only">Details</h2>
 ${details}
 </section>
+<section class="human-note" aria-labelledby="note-h">
+<h2 id="note-h">Human note</h2>
+${r.human_note ? `<p class="details">${text(r.human_note)}</p><details><summary>Edit note</summary>` : ''}
+<form method="post" action="/reports/${esc(encodeURIComponent(r.id))}/note${suffix}">
+<input type="hidden" name="csrf" value="${esc(csrf)}">
+<label for="note">Feedback for the AI reviewer</label>
+<div><input id="note" type="text" name="note" autocomplete="off" aria-describedby="note-help" pattern=".{0,${MAX_NOTE}}" value="${text(r.human_note ?? '')}"><button type="submit">Save note</button></div>
+<p id="note-help">One line, up to ${MAX_NOTE} characters. Omit sensitive data.${r.human_note ? ' Save an empty note to clear it.' : ''}</p>
+</form>
+${r.human_note ? '</details>' : ''}
+</section>
+${record}
 <footer class="detail-foot" aria-labelledby="facts-h">
 <h2 id="facts-h" class="sr-only">About this report</h2>
 <dl class="facts"><div class="fact"><dt>Updated</dt><dd>${when(r.updated_at)}</dd></div><div class="fact"><dt>Report ID</dt><dd class="id">${text(r.id)}</dd></div></dl>
@@ -264,6 +286,17 @@ code{background:var(--surface);padding:.1em .35em;border-radius:4px}
 .details{margin:0;padding:0;background:transparent;border:0;font:1rem/1.65 var(--sans);color:var(--ink);white-space:pre-wrap;overflow-wrap:anywhere;max-width:66ch}
 .note,.none{margin:0;color:var(--muted);font-size:.92rem;line-height:1.6}
 .note{margin-top:1.25rem}
+.human-note summary{cursor:pointer;color:var(--muted);font-size:.9rem;margin-top:.5rem}
+.human-note form,.human-note h2{margin-bottom:.6rem}
+.human-note form{margin-top:.65rem}
+.human-note label,#note-help{font-size:.85rem;color:var(--muted)}
+.human-note form div{display:flex;gap:.5rem;margin:.35rem 0}
+#note{flex:1;min-width:0;background:var(--bg);color:var(--ink);border:1px solid var(--hairline-strong);border-radius:6px;font:inherit;padding:.4rem .65rem}
+#note-help{margin:0}
+.human-note,.resolution{padding:1.25rem 0 2rem;border-top:1px solid var(--hairline)}
+.human-note h2,.resolution h2{font-size:1.12rem;letter-spacing:-.01em}
+.resolution dl{margin:0}
+.resolution dt{margin:1rem 0 .2rem;font-size:.85rem;font-weight:600;color:var(--muted)}
 .detail-foot{padding-top:1.25rem;border-top:1px solid var(--hairline)}
 .facts{margin:0;display:flex;flex-wrap:wrap;gap:.85rem 2.25rem;font-size:.84rem}
 .fact{display:flex;flex-direction:column;gap:.15rem;min-width:0}
@@ -359,7 +392,7 @@ export async function startDashboard(options: DashboardOptions): Promise<Dashboa
     const method = req.method ?? 'GET';
     const url = new URL(req.url ?? '/', `http://${host}`);
     const path = url.pathname;
-    const reportMatch = /^\/reports\/([^/]+)(\/status)?$/.exec(path);
+    const reportMatch = /^\/reports\/([^/]+)(\/status|\/note)?$/.exec(path);
 
     if (path === '/assets/dashboard.css') {
       if (method !== 'GET' && method !== 'HEAD') return fail(req, res, 405, 'Method not allowed', 'This address only supports reading.', { Allow: 'GET, HEAD' });
@@ -389,27 +422,40 @@ export async function startDashboard(options: DashboardOptions): Promise<Dashboa
         const report = store.get(id);
         if (!report) return fail(req, res, 404, 'Report not found', 'No report has that ID. It may belong to a different database.');
         const savedParam = url.searchParams.get('saved');
-        return send(req, res, 200, renderDetail(report, csrf, savedParam && isStatus(savedParam) ? savedParam : null, dataLabel, listQuery(view)));
+        return send(req, res, 200, renderDetail(report, csrf, savedParam === 'note' || isStatus(savedParam) ? savedParam : null, dataLabel, listQuery(view)));
       }
-      if (method !== 'POST') return fail(req, res, 405, 'Method not allowed', 'Change a status from the report page.', { Allow: 'POST' });
+      if (method !== 'POST') return fail(req, res, 405, 'Method not allowed', 'Use the form on the report page.', { Allow: 'POST' });
       // Cross-site state change protection: same-origin Origin, Fetch Metadata, form content type, token.
       const origin = req.headers.origin;
       const site = req.headers['sec-fetch-site'];
       const refuse = (why: string) => fail(req, res, 403, 'Request refused', `${why} Reload the report from the dashboard and try again.`);
       if (origin !== ownOrigin) return refuse('The request did not come from this dashboard.');
       if (site !== undefined && site !== 'same-origin') return refuse('The request came from another site.');
-      if (!/^application\/x-www-form-urlencoded(?:\s*;|$)/i.test(req.headers['content-type'] ?? '')) return fail(req, res, 415, 'Unsupported request', 'Use the status buttons on the report page.');
+      if (!/^application\/x-www-form-urlencoded(?:\s*;|$)/i.test(req.headers['content-type'] ?? '')) return fail(req, res, 415, 'Unsupported request', 'Use the form on the report page.');
       const declared = Number(req.headers['content-length'] ?? 0);
-      const raw = Number.isFinite(declared) && declared <= MAX_BODY ? await readBody(req, MAX_BODY) : null;
-      if (raw === null) return fail(req, res, 413, 'Request too large', 'The status form is small. Use the buttons on the report page.', { Connection: 'close' });
+      // A form-encoded Unicode code point can take up to 12 bytes, plus the token and keys.
+      const maxBody = action === '/note' ? MAX_NOTE * 12 + 128 : MAX_BODY;
+      const raw = Number.isFinite(declared) && declared <= maxBody ? await readBody(req, maxBody) : null;
+      if (raw === null) return fail(req, res, 413, 'Request too large', 'Use the form on the report page.', { Connection: 'close' });
       const form = new URLSearchParams(raw);
       const token = form.get('csrf');
       if (token === null || !sameToken(token, csrf)) return refuse('The page was out of date.');
-      const next = form.get('status');
-      if (next === null || !isStatus(next)) return fail(req, res, 400, 'Unknown status', 'Choose new, reviewing or resolved.');
-      if (!store.setStatus(id, next)) return fail(req, res, 404, 'Report not found', 'No report has that ID, so nothing was changed.');
       const query = new URLSearchParams(listQuery(view));
-      query.set('saved', next);
+      let changed: boolean;
+      if (action === '/note') {
+        const notes = form.getAll('note');
+        if (notes.length !== 1 || /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/u.test(notes[0]) || [...notes[0]].length > MAX_NOTE) {
+          return fail(req, res, 400, 'Invalid note', `Use a single line of up to ${MAX_NOTE} characters.`);
+        }
+        changed = store.setHumanNote(id, notes[0].trim() || null);
+        query.set('saved', 'note');
+      } else {
+        const next = form.get('status');
+        if (!isStatus(next)) return fail(req, res, 400, 'Unknown status', 'Choose new, reviewing or resolved.');
+        changed = store.setStatus(id, next);
+        query.set('saved', next);
+      }
+      if (!changed) return fail(req, res, 404, 'Report not found', 'No report has that ID, so nothing was changed.');
       res.writeHead(303, { ...securityHeaders, Location: `/reports/${encodeURIComponent(id)}?${query}`, 'Content-Length': 0 });
       return void res.end();
     }

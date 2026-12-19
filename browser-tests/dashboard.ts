@@ -95,3 +95,46 @@ test('kind and status counts follow the other filter through a status change', {
     await browser.close();
   }
 });
+
+test('a human can add, edit and clear feedback independently of the resolution', { timeout: 60_000 }, async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'papercuts-note-'));
+  const store = openStore(dir);
+  t.after(() => {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const { id } = store.create({ tool: 'Search', kind: 'failure', summary: 'Empty search failed' });
+  const dashboard = await startDashboard({ store, port: 0 });
+  t.after(() => dashboard.close());
+  const browser = await chromium.launch();
+  try {
+    const page = await browser.newPage({ javaScriptEnabled: false, viewport: { width: 375, height: 800 } });
+    page.setDefaultTimeout(5_000);
+    const detail = dashboard.url + 'reports/' + id + '?kind=failure';
+    await page.goto(detail);
+    const save = async (value: string) => {
+      await page.getByRole('textbox', { name: 'Feedback for the AI reviewer' }).fill(value);
+      await page.getByRole('button', { name: 'Save note' }).click();
+      await page.waitForURL(detail + '&saved=note');
+      assert.equal(await page.getByRole('status').innerText(), value ? 'Note saved.' : 'Note cleared.');
+      assert.equal(store.get(id)?.human_note, value || null);
+    };
+    await save('첫 의견');
+    await page.locator('.human-note summary').click();
+    const feedback = '빈 목록도 확인해 주세요.';
+    await save(feedback);
+    assert.equal(store.get(id)?.status, 'new');
+
+    store.resolve(id, { cause: 'Empty page', resolution: 'Allow empty results', prevention: 'Add a test' });
+    await page.goto(detail);
+    assert.equal(await page.locator('.human-note .details').innerText(), feedback);
+    assert.deepEqual(await page.locator('.resolution dd').allTextContents(), ['Empty page', 'Allow empty results', 'Add a test']);
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 375);
+    await page.getByRole('button', { name: 'Reopen as new' }).click();
+    await page.locator('.human-note summary').click();
+    await save('');
+    assert.equal(store.get(id)?.prevention, 'Add a test');
+  } finally {
+    await browser.close();
+  }
+});
