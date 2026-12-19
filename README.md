@@ -25,7 +25,7 @@ Clients that display MCP server instructions also receive guidance on when to fi
 
 ## Open the local dashboard
 
-The dashboard does not start automatically when you open Claude Code or file a report. After installing the plugin, start a new Claude Code session and run:
+The dashboard does not start automatically when you open Claude Code or file a report. After installing the plugin, start a new Claude Code session and ask Claude to open the Papercuts dashboard, or run:
 
 ```text
 /papercuts:dashboard
@@ -33,9 +33,9 @@ The dashboard does not start automatically when you open Claude Code or file a r
 
 This starts the local dashboard from the installed plugin (no `git clone` or `npm install` needed) and opens **http://127.0.0.1:4317** (or the URL printed when it starts). Browse the report list, open a receipt to see its details, and set its status to `new`, `reviewing`, or `resolved`. Changes persist after restart.
 
-Running the command again reopens the same dashboard. If a browser does not open, follow the printed URL on the machine running Claude Code. To use a different port, stop the running dashboard first and set `PAPERCUTS_PORT` before starting Claude Code (for example, `PAPERCUTS_PORT=4318 claude`).
+Running the command or asking again reopens the same dashboard. If a browser does not open, follow the printed URL on the machine running Claude Code. To use a different port, stop the running dashboard first and set `PAPERCUTS_PORT` before starting Claude Code (for example, `PAPERCUTS_PORT=4318 claude`).
 
-To stop the background dashboard server, run:
+To stop the background dashboard server, run the manual command (Claude will not stop it on its own):
 
 ```text
 /papercuts:dashboard-stop

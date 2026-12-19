@@ -14,7 +14,8 @@ function command(stop: boolean) {
   const skill = stop ? 'dashboard-stop' : 'dashboard';
   const md = readFileSync(join(root, 'skills', skill, 'SKILL.md'), 'utf8');
   const cmd = 'node "${CLAUDE_PLUGIN_ROOT}/src/dashboard-command.ts"' + (stop ? ' stop' : '');
-  assert.match(md, /^disable-model-invocation: true$/m);
+  if (stop) assert.match(md, /^disable-model-invocation: true$/m);
+  else assert.doesNotMatch(md, /^disable-model-invocation:/m);
   assert.deepEqual(md.split('\n').filter(line => line.startsWith('allowed-tools:')), [`allowed-tools: Bash(${cmd})`]);
   assert.deepEqual([...md.matchAll(/!`([^`]+)`/g)].map(m => m[1]), [cmd]);
   assert.ok(!md.includes('$ARGUMENTS'));
