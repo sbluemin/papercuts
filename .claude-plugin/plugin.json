@@ -1,6 +1,6 @@
 {
   "name": "papercuts",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "author": { "name": "Papercuts contributors" },
   "description": "Record manually requested tool friction reports in a local SQLite database."
 }
