@@ -386,7 +386,7 @@ export async function startDashboard(options: DashboardOptions): Promise<Dashboa
 
 // ---------- CLI ----------
 
-function parsePort(value: string | undefined): number {
+export function parsePort(value: string | undefined): number {
   if (value === undefined || value === '') return DEFAULT_PORT;
   if (!/^[0-9]{1,5}$/.test(value) || Number(value) > 65535) throw new Error(`PAPERCUTS_PORT must be a port number from 0 to 65535, got "${value}"`);
   return Number(value);
