@@ -19,7 +19,7 @@ Ask Claude explicitly, for example:
 
 > Use Papercuts to report an inefficiency with the Search tool: the results needed several retries. Don't include the actual queries or output. Give me the receipt ID.
 
-`report_papercut` accepts a tool name (or `general`, up to 120 characters), a category (`failure`, `inefficiency`, `confusing`, `missing`, or `other`), a summary (up to 200 characters), and optional details (up to 4,000 characters). A successful call returns a `PC-…` receipt. Use synthetic examples or summarize the problem; don't paste tokens, credentials, private paths, prompts, or raw tool output. Report text isn't automatically redacted.
+`report_papercut` accepts a tool name (or `general`, up to 120 characters), a category (`failure`, `inefficiency`, `confusing`, `missing`, or `other`), a summary (up to 200 characters), and optional details (up to 4,000 characters). A successful call returns a `PC-…` receipt. Use synthetic examples or summarize the problem; don't paste tokens, credentials, private paths, prompts, or raw tool output. Report text isn't automatically redacted. The MCP server also returns these explicit-request, privacy, and receipt guidelines in its `initialize` response (`instructions`) for clients that surface server instructions.
 
 ## Open the local dashboard
 

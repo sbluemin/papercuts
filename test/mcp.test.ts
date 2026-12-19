@@ -60,6 +60,8 @@ test('MCP negotiates a supported version and discovers exactly one tool after in
   assert.equal(replies[2].result.protocolVersion, '2025-06-18');
   assert.deepEqual(replies[2].result.capabilities, { tools: {} });
   assert.equal(replies[2].result.serverInfo.name, 'papercuts');
+  assert.equal(typeof replies[2].result.instructions, 'string');
+  assert.ok(replies[2].result.instructions.length > 0);
   const tools = replies[3].result.tools;
   assert.equal(tools.length, 1);
   assert.equal(tools[0].name, 'report_papercut');
@@ -81,6 +83,8 @@ test('MCP falls back to its preferred version and recovers from malformed or ove
   assert.deepEqual(replies.map(r => r.id), [null, null, null, null, 0, 1, 2, 3]);
   assert.deepEqual(replies.slice(0, 5).map(r => r.error.code), [-32700, -32700, -32700, -32600, -32602]);
   assert.equal(replies[5].result.protocolVersion, '2025-11-25');
+  assert.equal(typeof replies[5].result.instructions, 'string');
+  assert.ok(replies[5].result.instructions.length > 0);
   assert.equal(replies[6].error.code, -32602);
   assert.deepEqual(replies[7].result, {});
 });
@@ -136,6 +140,28 @@ test('MCP persists valid reports and returns only their IDs', async t => {
   } finally {
     store.close();
   }
+});
+
+test('MCP returns standard initialize instructions for every supported protocol version', async t => {
+  const seen: string[] = [];
+  for (const version of ['2025-11-25', '2025-06-18']) {
+    const dir = await temporaryDir(t);
+    const replies = await exchange(dir, ...[initialize(version), initialized, request(2, 'tools/list')].map(line));
+    assert.equal(replies[0].result.protocolVersion, version);
+    const { instructions } = replies[0].result;
+    assert.equal(typeof instructions, 'string');
+    assert.match(instructions, /explicitly asks/i);
+    assert.match(instructions, /once per request/i);
+    assert.match(instructions, /do not file reports automatically/i);
+    assert.match(instructions, /private paths/i);
+    assert.match(instructions, /request IDs/i);
+    assert.match(instructions, /PC-/);
+    seen.push(instructions);
+    assert.equal(replies[1].result.tools[0].name, 'report_papercut');
+    assert.match(replies[1].result.tools[0].description, /only when the user explicitly asks/i);
+    await assert.rejects(access(join(dir, 'reports.sqlite')), { code: 'ENOENT' });
+  }
+  assert.equal(seen[0], seen[1]);
 });
 
 test('MCP returns a generic error instead of exposing storage paths or input on failure', async t => {
