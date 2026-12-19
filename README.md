@@ -57,7 +57,7 @@ This starts the local dashboard from the installed plugin (no `git clone` or `np
 
 Use **Human note** on the report page to leave a single line of feedback for AI reviewers. The limit matches the 200-code-point report summary. Save to replace the note, or choose **Edit note** and save an empty field to clear it. Connected AI clients can read the note with `get_papercut`, so omit sensitive information. Status and resolution updates preserve the note.
 
-Running the command or asking again reopens the same dashboard. If a browser does not open, follow the printed URL on the machine running Claude Code. To use a different port, stop the running dashboard first and set `PAPERCUTS_PORT` before starting Claude Code (for example, `PAPERCUTS_PORT=4318 claude`).
+Running the command or asking again reopens the same dashboard. When the plugin is updated, a running dashboard from an older installed version exits automatically once a newer Papercuts version is installed alongside it, and running `/papercuts:dashboard` from a newer plugin replaces any older managed dashboard on the same data directory automatically (without touching unrelated processes or same-version servers). If a browser does not open, follow the printed URL on the machine running Claude Code. To use a different port, stop the running dashboard first and set `PAPERCUTS_PORT` before starting Claude Code (for example, `PAPERCUTS_PORT=4318 claude`).
 
 To stop the background dashboard server, run the manual command (Claude cannot invoke the `dashboard-stop` skill):
 

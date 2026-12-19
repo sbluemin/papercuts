@@ -4,7 +4,8 @@
 //   GET  /                      list (?status=…, ?kind=…, ?page=N)
 //   GET  /reports/<id>          detail + manual status change
 //   POST /reports/<id>/status   change status (same-origin form, CSRF token required)
-//   GET  /assets/dashboard.css  the only asset; nothing is loaded from other origins
+//   GET  /assets/dashboard.css  stylesheet; nothing is loaded from other origins
+//   GET  /favicon.svg           vector tab icon (and /favicon.ico fallback)
 //
 // Run: `node src/dashboard.ts` (PAPERCUTS_PORT, default 4317, 0 = any free port;
 // PAPERCUTS_DATA_DIR selects the report database, default ~/.papercuts).
@@ -95,7 +96,8 @@ function shell(title: string, body: string, dataLabel: string): string {
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="referrer" content="same-origin">
 <title>${text(title)}</title>
-<link rel="icon" href="data:,">
+<link rel="icon" href="/favicon.ico" sizes="32x32">
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
 <link rel="stylesheet" href="/assets/dashboard.css">
 </head>
 <body>
@@ -332,8 +334,15 @@ main{padding-top:.9rem;padding-bottom:2.5rem}
 
 // ---------- HTTP plumbing ----------
 
+const faviconSvg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><path d="M7 3h12l7 7v17a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z" fill="#fafaf9" stroke="#18181b" stroke-width="2.2" stroke-linejoin="round"/><path d="M19 3v6a1 1 0 0 0 1 1h6" fill="#e6e6e2" stroke="#18181b" stroke-width="2" stroke-linejoin="round"/><path d="M10 13h6M10 18h4" stroke="#5c5c66" stroke-width="2" stroke-linecap="round"/><path d="M11 25L27 14" stroke="#c42836" stroke-width="3.2" stroke-linecap="round"/></svg>\n';
+// 32x32 PNG-encoded ICO fallback matching faviconSvg for clients requesting /favicon.ico.
+const faviconIco = Buffer.from(
+  'AAABAAEAICAAAAEAIABmAwAAFgAAAIlQTkcNChoKAAAADUlIRFIAAAAgAAAAIAgGAAAAc3p69AAAAxtJREFUeJzEl19IU1Ecx793y3DlCpdrc1tTpwshSPTB6B8+iCKmIEUEEhSpTTAqMaQiJUKylj5kGCZYEPhQvfgYVJChUPZgmobgvzKd21zLUkudu7ez4dbudW73bg4/cLnn/s65v9/3nvP7Hc4VYZMRYZPZwjXEx8cn0DRlpChkA9QuCIBhMEBRzkKz2fyV7zsU16BUqt4R81GECBExRUQc4SuCI0AjUSjoBYrQ2tqCvLxc8EWr1bnvBkMJWlraphjGkWW1WkeDvcfKgbi4xVhXcFc7PT0NoWAwlKK8vERNUVGdruUMNj4iSegRQdOi7mAiIlYFfEVEtAz5iOCWIeNprKYCb/T6FAwPjyAj4+CaPuJKzTCiLtJMJteyb5+IPZBiECKVlZeRmBhwuTVyuVzGNbJmgCEyfdoQQkFBvvviQvYDZGYe8vikAgpYD6OxCUNDw377UlP1qK6+GPB9MfmW/OjtOC5V3FaJVRfSLP0LggQEQiQKnMeO8W8wSuVI2LLV9Xh2LlY8CAsaBAkI9oV+oWmYHrdjurnNE9wNWVmH77CwZ8Afi9+nMHa9DvN9Az6BGcyurDQVjvbej6gA6/MOTDQ2g/676LWZnQ48+PMTg0vzd7jjQ05CbvI5Zn5grLYev7o/sMbFHMtFVfsTLK3jO+Sd0Df57K860V90mhU8Kk6GvQ/vQXapbN3gLsJKQufvOYzXNcL+8g3LLsvLRtKNKoh3SN37AMIV4I/ZrvcYJ1PusNm9NrE0Bkk3r0KWk8Xbj2ABruSaaGiG9UUHy77z8AHobl1DlFzQKU6YgPlPnzFKymtp0uS1iSTR0F6pwO6TRQgFfgJIDU82PYKprZ1ljtm/D7r6GkTvUSNUeAmYfvqMHVwshqaiFKpzxa5yQDjwEsA4VrxtSYoOKXdrIdEnYyPgJUBZfALL0xZEazVQkDYVtXEbKGv+bDabnVk9CPT29v0ftE2CxJoqKM+cEhy8p+ej+07c0sT/DLffz4+J+i258S9knhABry0WUw7XviaDnE6qjMzBCDY2/Bfi+by/HmEnzwiw6X/H/wAAAP//Tk0J0QAAAAZJREFUAwBvbBMdlgOTNAAAAABJRU5ErkJggg==',
+  'base64',
+);
+
 const securityHeaders = {
-  'Content-Security-Policy': "default-src 'none'; style-src 'self'; img-src data:; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
+  'Content-Security-Policy': "default-src 'none'; style-src 'self'; img-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
   'X-Content-Type-Options': 'nosniff',
   'X-Frame-Options': 'DENY',
   // same-origin (not no-referrer): browsers send `Origin: null` on form POSTs under no-referrer, which the strict Origin check must refuse.
@@ -343,8 +352,8 @@ const securityHeaders = {
   'Cache-Control': 'no-store',
 };
 
-function send(req: IncomingMessage, res: ServerResponse, status: number, body: string, type = 'text/html; charset=utf-8', extra: Record<string, string> = {}) {
-  const buf = Buffer.from(body, 'utf8');
+function send(req: IncomingMessage, res: ServerResponse, status: number, body: string | Buffer, type = 'text/html; charset=utf-8', extra: Record<string, string> = {}) {
+  const buf = typeof body === 'string' ? Buffer.from(body, 'utf8') : body;
   res.writeHead(status, { ...securityHeaders, 'Content-Type': type, 'Content-Length': buf.length, ...extra });
   res.end(req.method === 'HEAD' ? undefined : buf);
 }
@@ -397,6 +406,14 @@ export async function startDashboard(options: DashboardOptions): Promise<Dashboa
     if (path === '/assets/dashboard.css') {
       if (method !== 'GET' && method !== 'HEAD') return fail(req, res, 405, 'Method not allowed', 'This address only supports reading.', { Allow: 'GET, HEAD' });
       return send(req, res, 200, css, 'text/css; charset=utf-8', { 'Cache-Control': 'no-cache' });
+    }
+    if (path === '/favicon.svg') {
+      if (method !== 'GET' && method !== 'HEAD') return fail(req, res, 405, 'Method not allowed', 'This address only supports reading.', { Allow: 'GET, HEAD' });
+      return send(req, res, 200, faviconSvg, 'image/svg+xml; charset=utf-8', { 'Cache-Control': 'no-cache' });
+    }
+    if (path === '/favicon.ico') {
+      if (method !== 'GET' && method !== 'HEAD') return fail(req, res, 405, 'Method not allowed', 'This address only supports reading.', { Allow: 'GET, HEAD' });
+      return send(req, res, 200, faviconIco, 'image/x-icon', { 'Cache-Control': 'no-cache' });
     }
 
     if (path === '/' && method !== 'GET' && method !== 'HEAD') {
