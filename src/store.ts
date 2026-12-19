@@ -9,9 +9,17 @@ export const statuses = ['new', 'reviewing', 'resolved'] as const;
 export type Kind = typeof kinds[number];
 export type Status = typeof statuses[number];
 export type ReportInput = { tool: string; kind: Kind; summary: string; details?: string };
-export type Report = { id: string; tool: string; kind: Kind; summary: string; details: string | null; status: Status; created_at: string; updated_at: string };
+type ReportSummary = { id: string; tool: string; kind: Kind; summary: string; status: Status; created_at: string; updated_at: string };
 
-type ReportSummary = Omit<Report, 'details'>;
+export type Resolution = { cause: string; resolution: string; prevention: string };
+export type Report = ReportSummary & {
+  details: string | null;
+  human_note: string | null;
+  cause: string | null;
+  resolution: string | null;
+  prevention: string | null;
+};
+
 const uuidPattern = /^PC-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 export const isReportId = (value: string) => uuidPattern.test(value);
 export const isStatus = (value: unknown): value is Status => statuses.some(s => s === value);
@@ -33,10 +41,19 @@ export function openStore(dir = process.env.PAPERCUTS_DATA_DIR ?? join(homedir()
         summary TEXT NOT NULL, details TEXT, status TEXT NOT NULL CHECK (status IN ('new','reviewing','resolved')),
         created_at TEXT NOT NULL, updated_at TEXT NOT NULL
       ) STRICT; CREATE INDEX reports_recent ON reports(created_at DESC, id DESC);`);
-    } else if (version !== 1 && version !== 2) {
+    } else if (version !== 1 && version !== 2 && version !== 3) {
       throw new Error('Unsupported Papercuts database version');
     }
-    if (version !== 2) db.exec('CREATE INDEX reports_by_status ON reports(status, created_at DESC, id DESC); PRAGMA user_version = 2;');
+    if (version === 0 || version === 1) {
+      db.exec('CREATE INDEX reports_by_status ON reports(status, created_at DESC, id DESC);');
+    }
+    if (version !== 3) {
+      db.exec(`ALTER TABLE reports ADD COLUMN cause TEXT;
+        ALTER TABLE reports ADD COLUMN human_note TEXT;
+        ALTER TABLE reports ADD COLUMN resolution TEXT;
+        ALTER TABLE reports ADD COLUMN prevention TEXT;
+        PRAGMA user_version = 3;`);
+    }
     db.exec('COMMIT');
   } catch (error) {
     db.close();
@@ -52,10 +69,16 @@ export function openStore(dir = process.env.PAPERCUTS_DATA_DIR ?? join(homedir()
   const listByBoth = db.prepare(`SELECT ${columns} FROM reports WHERE status = ? AND kind = ? ${order}`);
   const counts = db.prepare('SELECT status, kind, count(*) AS total FROM reports GROUP BY status, kind');
   const update = db.prepare('UPDATE reports SET status = ?, updated_at = ? WHERE id = ?');
+  const updateNote = db.prepare('UPDATE reports SET human_note = ?, updated_at = ? WHERE id = ?');
+  const resolve = db.prepare(`UPDATE reports SET status = 'resolved', cause = ?, resolution = ?, prevention = ?, updated_at = ?
+    WHERE id = ?`);
   return {
     create(input: ReportInput): Report {
       const timestamp = new Date().toISOString();
-      const report: Report = { ...input, details: input.details ?? null, id: `PC-${randomUUID()}`, status: 'new', created_at: timestamp, updated_at: timestamp };
+      const report: Report = {
+        ...input, details: input.details ?? null, human_note: null, cause: null, resolution: null, prevention: null,
+        id: `PC-${randomUUID()}`, status: 'new', created_at: timestamp, updated_at: timestamp,
+      };
       insert.run(report.id, report.tool, report.kind, report.summary, report.details, report.status, timestamp, timestamp);
       return report;
     },
@@ -75,6 +98,12 @@ export function openStore(dir = process.env.PAPERCUTS_DATA_DIR ?? join(homedir()
     setStatus(id: string, status: Status): boolean {
       if (!isStatus(status)) throw new TypeError('Invalid report status');
       return update.run(status, new Date().toISOString(), id).changes === 1;
+    },
+    setHumanNote(id: string, note: string | null): boolean {
+      return updateNote.run(note, new Date().toISOString(), id).changes === 1;
+    },
+    resolve(id: string, record: Resolution): boolean {
+      return resolve.run(record.cause, record.resolution, record.prevention, new Date().toISOString(), id).changes === 1;
     },
     close(): void { db.close(); },
   };

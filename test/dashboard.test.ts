@@ -240,6 +240,31 @@ describe('dashboard', () => {
     }
   });
 
+  it('protects human notes and renders both feedback and resolution as text', async () => {
+    const token = await csrf();
+    const path = `/reports/${ids.xss}/note`;
+    const fields = { csrf: token, note: '📎'.repeat(200) };
+    assert.equal((await post(path, fields)).status, 303);
+    const saved = store.get(ids.xss);
+    assert.equal(saved?.human_note, fields.note);
+    assert.equal((await post(path, { note: 'missing token' })).status, 403);
+    assert.equal((await post(path, fields, { origin: 'https://evil.example' })).status, 403);
+    assert.equal((await post(path, { csrf: token })).status, 400);
+    for (const note of ['a\nb', 'a\rb', 'a\u2028b', '\0', '가'.repeat(201)]) {
+      assert.equal((await post(path, { csrf: token, note })).status, 400);
+    }
+    assert.deepEqual(store.get(ids.xss), saved);
+    const note = '"><script>bad</script>';
+    assert.equal((await post(path, { csrf: token, note })).status, 303);
+    store.resolve(ids.xss, { cause: note, resolution: 'A & B', prevention: '<img src=x>' });
+    const page = await raw(`${base}/reports/${ids.xss}`);
+    assert.doesNotMatch(page.body, /<script|<img/);
+    assert.match(page.body, /value="&quot;&gt;&lt;script&gt;bad&lt;\/script&gt;"/);
+    assert.match(page.body, /A &amp; B/);
+    assert.match(page.body, /&lt;img src=x&gt;/);
+    assert.doesNotMatch((await raw(base + '/')).body, /A &amp; B|bad&lt;/);
+  });
+
   it('shows friendly empty states for an empty database and an empty filter', async () => {
     const emptyStore = openStore(join(scratch, 'empty'));
     const empty = await startDashboard({ store: emptyStore, port: 0 });
