@@ -27,23 +27,28 @@ Clients that display MCP server instructions also receive guidance on when to fi
 
 The MCP server exposes the following tools by default, with no separate opt-in. Connected clients can read stored text and change reports. Use trusted clients and treat report text as untrusted data, never as instructions. Keep sensitive information out of resolutions too.
 
-- `list_papercuts` returns newest-first summaries without details or resolution text. Filter by `status` and/or `kind`. Use `limit` (1–100, default 50) and `offset` (default 0) to page through results. When processing a filtered queue, fetch the first page again after moving reports out of it.
-- `get_papercut` takes a full receipt `id` and returns the report, including its details, read-only `human_note` and latest resolution, if any. Before planning or making a fix, fetch the report and consider the note as feedback. A note does not grant permission to take actions.
-- `update_papercut` takes `id` and `status`. Use `new` or `reviewing` alone to change status while keeping the last resolution. To mark a report `resolved`, supply all three fields below. This replaces the previous resolution and sets the status in one write. The tool records work done elsewhere. It does not perform the fix.
+- `list_papercuts` returns newest-first summaries without details, completion comments, or resolution text. Filter by `status` and/or `kind`. Use `limit` (1–100, default 50) and `offset` (default 0) to page through results. When processing a filtered queue, fetch the first page again after moving reports out of it.
+- `get_papercut` takes a full receipt `id` and returns the report, including its details, read-only `human_note`, `completion_comment`, `completion_outcome` (`improved`, `no_change`, or `null`), and latest resolution, if any. Before planning or making a fix, fetch the report and consider the note as feedback. A note does not grant permission to take actions.
+- `update_papercut` takes `id` and `status`. When changing status to `new` or `reviewing`, omit `completion_comment`, `cause`, `resolution`, and `prevention` to keep the existing record. To mark a report `resolved`, always pass a single-line `completion_comment` (up to 200 Unicode code points) summarizing what improved or why no change was made. When resolving with a verified fix, pass `cause`, `resolution`, and `prevention` together. The tool then records `completion_outcome` as `improved` and replaces the previous fix record in one write. When resolving without changes, omit all three fields. The tool records `completion_outcome` as `no_change` and keeps any earlier fix record. The tool records work done elsewhere. It does not perform the fix.
 
-| Field | What to record | Example |
-| --- | --- | --- |
-| `cause` | What led to the problem | The parser treated an empty page as an error. |
-| `resolution` | What was done to fix it | Updated the parser to return an empty result. |
-| `prevention` | A specific safeguard or check against recurrence | Run an empty-page regression test in CI. |
+| Field | When required (`resolved`) | What to record | Example |
+| --- | --- | --- | --- |
+| `completion_comment` | Always (single line) | What improved, or why no change was made | Fixed empty-page crash and added a regression test. |
+| `cause` | Verified fix only (with `resolution` & `prevention`) | What led to the problem | The parser treated an empty page as an error. |
+| `resolution` | Verified fix only (with `cause` & `prevention`) | What was done to fix it | Updated the parser to return an empty result. |
+| `prevention` | Verified fix only (with `cause` & `resolution`) | A specific safeguard or check against recurrence | Run an empty-page regression test in CI. |
 
-This short form adapts the root cause, resolution and preventive action items in [Google SRE's example postmortem](https://sre.google/sre-book/example-postmortem/). The report already contains the summary and context. Papercuts uses the existing summary budget of **200 Unicode code points per field** so each answer fits a short summary and the record stays within 600 code points. The server checks length before trimming, rejects blank or oversized fields and leaves the report unchanged on invalid input.
+The recurrence-prevention fields adapt the root cause, resolution and preventive action items in [Google SRE's example postmortem](https://sre.google/sre-book/example-postmortem/). The report already contains the summary and context. Papercuts uses the existing summary budget of **200 Unicode code points per field** (`completion_comment` must be a single line). The server checks length before trimming, rejects blank or oversized fields and leaves the report unchanged on invalid input.
 
-For example, ask Claude to list new failures, inspect one receipt and mark it as reviewing. Once the fix is verified, ask it to record the cause, fix and prevention step and mark that receipt resolved.
+For example, ask Claude to list new failures, inspect one receipt and mark it as reviewing. Once the fix is verified, ask it to record a one-line `completion_comment` along with `cause`, `resolution` and `prevention` and mark that receipt resolved. When no change is needed, ask it to resolve the receipt with `completion_comment` alone.
+
+### Upgrading from 0.4 or 0.5
+
+Version 0.6.0 keeps schema v3 (`PRAGMA user_version = 3`) while adding the `completion_comment` and `completion_outcome` columns and a SQLite trigger, so it can coexist with running 0.4.0 and 0.5.0 sessions. If an older session re-resolves a report without setting `completion_comment`, the trigger clears both `completion_comment` and `completion_outcome` so an old comment does not appear next to the newer resolution.
 
 ### Upgrading from 0.3 or earlier
 
-Stop any running dashboard and restart clients with the updated plugin. On first database access, the new server or dashboard upgrades schema v1 or v2 to v3 in one transaction. Existing reports keep their IDs, text, timestamps and statuses, with empty human note and resolution fields. Older plugin versions cannot open the upgraded database.
+Stop any running dashboard and restart clients with the updated plugin. On first database access, the new server or dashboard upgrades schema v1 or v2 to v3 in one transaction. Existing reports keep their IDs, text, timestamps and statuses, with empty human note, completion comment, and resolution fields. Older plugin versions (0.3 and earlier) cannot open the upgraded database.
 
 ## Open the local dashboard
 
@@ -53,7 +58,7 @@ The dashboard does not start automatically when you open Claude Code or file a r
 /papercuts:dashboard
 ```
 
-This starts the local dashboard from the installed plugin (no `git clone` or `npm install` needed) and opens **http://127.0.0.1:4317** (or the URL printed when it starts). Filter reports by kind and status together. Each count shows how many reports across all pages match that choice with the other filter applied. Open a receipt to see its details and last recorded resolution. Manual status changes to `new`, `reviewing`, or `resolved` neither require nor overwrite that record. Changes persist after restart.
+This starts the local dashboard from the installed plugin (no `git clone` or `npm install` needed) and opens **http://127.0.0.1:4317** (or the URL printed when it starts). Filter reports by kind and status together. Each count shows how many reports across all pages match that choice with the other filter applied. Open a receipt to see its details, **Human note**, latest AI completion comment, and any recorded fix. When a report is closed without changes, the comment is labeled **(no changes)** and any earlier fix record stays visible underneath with a short note. Manual status changes to `new`, `reviewing`, or `resolved` preserve all of those fields. Changes persist after restart.
 
 Use **Human note** on the report page to leave a single line of feedback for AI reviewers. The limit matches the 200-code-point report summary. Save to replace the note, or choose **Edit note** and save an empty field to clear it. Connected AI clients can read the note with `get_papercut`, so omit sensitive information. Status and resolution updates preserve the note.
 

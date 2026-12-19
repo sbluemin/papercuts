@@ -125,15 +125,128 @@ test('a human can add, edit and clear feedback independently of the resolution',
     await save(feedback);
     assert.equal(store.get(id)?.status, 'new');
 
-    store.resolve(id, { cause: 'Empty page', resolution: 'Allow empty results', prevention: 'Add a test' });
+    store.resolve(id, {
+      completion_comment: 'Handled empty search pages and added a regression test.',
+      cause: 'Empty page',
+      resolution: 'Allow empty results',
+      prevention: 'Add a test',
+    });
     await page.goto(detail);
     assert.equal(await page.locator('.human-note .details').innerText(), feedback);
+    assert.equal(await page.locator('.resolution .completion-comment .field-label').innerText(), 'AI completion comment');
+    assert.equal(await page.locator('.resolution .completion-comment .details').innerText(), 'Handled empty search pages and added a regression test.');
     assert.deepEqual(await page.locator('.resolution dd').allTextContents(), ['Empty page', 'Allow empty results', 'Add a test']);
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 375);
     await page.getByRole('button', { name: 'Reopen as new' }).click();
     await page.locator('.human-note summary').click();
     await save('');
+    assert.equal(store.get(id)?.completion_comment, 'Handled empty search pages and added a regression test.');
+    assert.equal(store.get(id)?.completion_outcome, 'improved');
     assert.equal(store.get(id)?.prevention, 'Add a test');
+  } finally {
+    await browser.close();
+  }
+});
+
+test('375px light and dark views render improved, no-change, and reopened-no-change completions without horizontal overflow', { timeout: 60_000 }, async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'papercuts-completion-mobile-'));
+  const store = openStore(dir);
+  t.after(() => {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  const longToken = 'https://internal.example/' + 'segment-'.repeat(12) + 'end';
+  const improved = store.create({ tool: 'Parser', kind: 'failure', summary: 'Improved completion mobile check' });
+  store.resolve(improved.id, {
+    completion_comment: `Fixed parser edge case (${longToken})`,
+    cause: 'Unhandled empty token',
+    resolution: 'Added boundary guard',
+    prevention: 'Added fuzz regression case',
+  });
+
+  const noChange = store.create({ tool: 'CLI', kind: 'confusing', summary: 'Initial no-change mobile check' });
+  store.resolve(noChange.id, {
+    completion_comment: `Confirmed existing behavior matches spec (${longToken})`,
+  });
+
+  const reopened = store.create({ tool: 'Router', kind: 'inefficiency', summary: 'Reopened then closed without changes' });
+  store.resolve(reopened.id, {
+    completion_comment: 'Cached compiled route patterns.',
+    cause: 'Patterns recompiled per request',
+    resolution: 'Added route cache map',
+    prevention: 'Benchmark guard in CI',
+  });
+  store.setStatus(reopened.id, 'new');
+  store.resolve(reopened.id, {
+    completion_comment: 'Re-verified after reopen; cache already covers this path.',
+  });
+
+  const dashboard = await startDashboard({ store, port: 0 });
+  t.after(() => dashboard.close());
+  const browser = await chromium.launch();
+  try {
+    for (const colorScheme of ['light', 'dark'] as const) {
+      const page = await browser.newPage({ javaScriptEnabled: false, colorScheme, viewport: { width: 375, height: 800 } });
+      page.setDefaultTimeout(5_000);
+      try {
+        // List view stays free of completion comments and horizontal overflow.
+        await page.goto(dashboard.url);
+        assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 375);
+        assert.equal(await page.locator('.completion-comment').count(), 0);
+
+        // 1) Improved completion detail.
+        await page.goto(`${dashboard.url}reports/${improved.id}`);
+        assert.equal(await page.locator('.completion-comment .field-label').innerText(), 'AI completion comment');
+        assert.equal(await page.locator('.completion-comment .details').innerText(), `Fixed parser edge case (${longToken})`);
+        assert.deepEqual(await page.locator('.resolution dd').allTextContents(), ['Unhandled empty token', 'Added boundary guard', 'Added fuzz regression case']);
+        assert.equal(await page.locator('.resolution .note').count(), 0);
+        assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 375);
+
+        // 2) Initial no-change completion detail.
+        await page.goto(`${dashboard.url}reports/${noChange.id}`);
+        assert.equal(await page.locator('.completion-comment .field-label').innerText(), 'AI completion comment (no changes)');
+        assert.equal(await page.locator('.completion-comment .details').innerText(), `Confirmed existing behavior matches spec (${longToken})`);
+        assert.equal(await page.locator('.resolution .note').innerText(), 'No earlier fix was recorded.');
+        assert.equal(await page.locator('.resolution dl').count(), 0);
+        assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 375);
+
+        // 3) Previously improved -> reopened -> no-change completion detail + human note & manual status flow.
+        await page.goto(`${dashboard.url}reports/${reopened.id}`);
+        assert.equal(await page.locator('.completion-comment .field-label').innerText(), 'AI completion comment (no changes)');
+        assert.equal(await page.locator('.completion-comment .details').innerText(), 'Re-verified after reopen; cache already covers this path.');
+        assert.equal(await page.locator('.resolution .note').innerText(), 'Earlier fix record preserved below.');
+        assert.deepEqual(await page.locator('.resolution dd').allTextContents(), ['Patterns recompiled per request', 'Added route cache map', 'Benchmark guard in CI']);
+        assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 375);
+
+        // Add or edit human_note and cycle manual status while verifying preservation & zero horizontal scroll.
+        if (await page.locator('.human-note summary').count() > 0) {
+          await page.locator('.human-note summary').click();
+        }
+        const noteText = `Checked in ${colorScheme} mode`;
+        await page.getByRole('textbox', { name: 'Feedback for the AI reviewer' }).fill(noteText);
+        await page.getByRole('button', { name: 'Save note' }).click();
+        assert.equal(await page.locator('.human-note .details').innerText(), noteText);
+        assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 375);
+
+        await page.getByRole('button', { name: 'Reopen as new' }).click();
+        assert.equal(await page.getByRole('status').innerText(), 'Status changed to New.');
+        assert.equal(await page.locator('.completion-comment .field-label').innerText(), 'AI completion comment (no changes)');
+        assert.deepEqual(await page.locator('.resolution dd').allTextContents(), ['Patterns recompiled per request', 'Added route cache map', 'Benchmark guard in CI']);
+        assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 375);
+
+        await page.getByRole('button', { name: 'Start reviewing' }).click();
+        assert.equal(await page.getByRole('status').innerText(), 'Status changed to Reviewing.');
+        await page.getByRole('button', { name: 'Mark resolved' }).click();
+        assert.equal(await page.getByRole('status').innerText(), 'Status changed to Resolved.');
+        assert.equal(await page.locator('.human-note .details').innerText(), noteText);
+        assert.equal(await page.locator('.completion-comment .details').innerText(), 'Re-verified after reopen; cache already covers this path.');
+        assert.equal(await page.locator('.resolution .note').innerText(), 'Earlier fix record preserved below.');
+        assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 375);
+      } finally {
+        await page.close();
+      }
+    }
   } finally {
     await browser.close();
   }
