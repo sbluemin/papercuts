@@ -97,20 +97,20 @@ function renderList(rows: Row[], status: Status | null, page: number, hasMore: b
   let content: string;
   if (rows.length === 0) {
     content = status || page > 1
-      ? `<div class="empty"><h2>${status ? `No ${esc(statusLabel[status].toLowerCase())} reports${page > 1 ? ' on this page' : ''}` : 'Nothing on this page'}</h2><p>${status ? 'Reports move here when you change their status.' : 'This page is past the last report.'}</p><p><a class="button" href="/">Show all reports</a></p></div>`
+      ? `<div class="empty"><h2>${status ? `No ${esc(statusLabel[status].toLowerCase())} reports${page > 1 ? ' on this page' : ''}` : 'Nothing on this page'}</h2><p>${status ? 'Reports move here when you change their status.' : 'This page is past the last report.'}</p><p class="actions"><a class="button" href="/">Show all reports</a></p></div>`
       : `<div class="empty"><h2>No reports yet</h2><p>Reports show up here after a tool call to <code>report_papercut</code>. In Claude Code, ask Claude to report a papercut when a tool gets in your way, then reload this page.</p></div>`;
   } else {
     content = `<ol class="reports">${rows.map(r => {
       const st: Status = isStatus(r.status) ? r.status : 'new';
       const summary = text(r.summary);
       const head = isReportId(r.id) ? `<a href="/reports/${esc(encodeURIComponent(r.id))}">${summary}</a>` : summary;
-      return `<li class="report stitched" data-status="${st}"><h2 class="summary">${head}</h2><p class="state badge" data-status="${st}">${esc(statusLabel[st])}</p><p class="meta"><span class="tool">${text(r.tool)}</span><span>${label(kindLabel, r.kind)}</span>${when(r.created_at)}<span class="id">${text(r.id.slice(0, 11))}</span></p></li>`;
+      return `<li class="report stitched" data-status="${st}"><h2 class="summary">${head}</h2><p class="state badge" data-status="${st}">${esc(statusLabel[st])}</p><p class="meta"><span class="tool">${text(r.tool)}</span><span>${label(kindLabel, r.kind)}</span>${when(r.created_at)}</p><span class="id">${text(r.id.slice(0, 11))}</span></li>`;
     }).join('')}</ol>`;
   }
   const pager = page > 1 || hasMore
-    ? `<nav class="pager" aria-label="Pages">${page > 1 ? `<a href="${esc(listHref(status, page - 1))}" rel="prev">Newer</a>` : '<span></span>'}<span>Page ${page}</span>${hasMore ? `<a href="${esc(listHref(status, page + 1))}" rel="next">Older</a>` : '<span></span>'}</nav>`
+    ? `<nav class="pager" aria-label="Pages">${page > 1 ? `<a href="${esc(listHref(status, page - 1))}" rel="prev">Newer</a>` : '<span></span>'}<span class="page-num">Page ${page}</span>${hasMore ? `<a href="${esc(listHref(status, page + 1))}" rel="next">Older</a>` : '<span></span>'}</nav>`
     : '';
-  return shell('Papercuts reports', `<h1 class="page-title">Reports</h1><nav class="filter" aria-label="Filter by status"><ul>${tabs}</ul></nav>${content}${pager}`, dataLabel);
+  return shell('Papercuts reports', `<div class="list-head"><h1 class="page-title">Reports</h1><nav class="filter" aria-label="Filter by status"><ul>${tabs}</ul></nav></div>${content}${pager}`, dataLabel);
 }
 
 function renderDetail(r: Report, csrf: string, saved: Status | null, dataLabel: string): string {
@@ -120,91 +120,121 @@ function renderDetail(r: Report, csrf: string, saved: Status | null, dataLabel: 
     ? '<p class="none">No details were included with this report.</p>'
     : `<pre class="details">${esc(shown.slice(0, MAX_DETAILS_SHOWN))}</pre>${shown.length > MAX_DETAILS_SHOWN ? `<p class="note">Showing the first ${MAX_DETAILS_SHOWN.toLocaleString('en-US')} of ${shown.length.toLocaleString('en-US')} characters.</p>` : ''}`;
   const buttons = statuses.map(s => s === st
-    ? `<button type="button" disabled aria-current="true" data-status="${s}">${esc(statusLabel[s])}</button>`
+    ? `<button type="button" disabled aria-current="true" class="status-current" data-status="${s}">${esc(statusLabel[s])}</button>`
     : `<button type="submit" name="status" value="${s}" data-status="${s}">${s === 'resolved' ? 'Mark resolved' : s === 'reviewing' ? 'Start reviewing' : 'Reopen as new'}</button>`).join('');
-  const body = `<p class="back"><a href="/">All reports</a></p>
-${saved ? `<p class="banner" role="status">Status changed to ${esc(statusLabel[saved])}.</p>` : ''}
-<header class="detail-head stitched" data-status="${st}">
-<p class="state badge" data-status="${st}">${esc(statusLabel[st])}</p>
+  const body = `<nav class="back" aria-label="Back"><a href="/">All reports</a></nav>
+${saved ? `<p class="banner" role="status" data-status="${saved}">Status changed to ${esc(statusLabel[saved])}.</p>` : ''}
+<article>
+<header class="detail-head">
 <h1>${text(r.summary)}</h1>
+<p class="meta"><span class="tool"><span class="sr-only">Tool </span>${text(r.tool)}</span><span><span class="sr-only">Kind </span>${label(kindLabel, r.kind)}</span><span><span class="sr-only">Reported </span>${when(r.created_at)}</span></p>
 </header>
-<div class="cols">
-<section class="main" aria-labelledby="details-h"><h2 id="details-h">Details</h2>${details}</section>
-<aside class="side">
-<section aria-labelledby="status-h"><h2 id="status-h">Status</h2>
-<form method="post" action="/reports/${esc(encodeURIComponent(r.id))}/status" class="statuses"><input type="hidden" name="csrf" value="${esc(csrf)}">${buttons}</form></section>
-<section aria-labelledby="facts-h"><h2 id="facts-h">About this report</h2>
-<dl class="facts"><dt>Tool</dt><dd>${text(r.tool)}</dd><dt>Kind</dt><dd>${label(kindLabel, r.kind)}</dd><dt>Reported</dt><dd>${when(r.created_at)}</dd><dt>Updated</dt><dd>${when(r.updated_at)}</dd><dt>Report ID</dt><dd class="id">${text(r.id)}</dd></dl></section>
-</aside>
-</div>`;
+<section class="status-bar" aria-labelledby="status-h">
+<h2 id="status-h" class="bar-label">Status</h2>
+<form method="post" action="/reports/${esc(encodeURIComponent(r.id))}/status" class="statuses"><input type="hidden" name="csrf" value="${esc(csrf)}">${buttons}</form>
+</section>
+<section class="detail-body" aria-labelledby="details-h">
+<h2 id="details-h" class="sr-only">Details</h2>
+${details}
+</section>
+<footer class="detail-foot" aria-labelledby="facts-h">
+<h2 id="facts-h" class="sr-only">About this report</h2>
+<dl class="facts"><div class="fact"><dt>Updated</dt><dd>${when(r.updated_at)}</dd></div><div class="fact"><dt>Report ID</dt><dd class="id">${text(r.id)}</dd></div></dl>
+</footer>
+</article>`;
   return shell(`${clean(r.summary).slice(0, 80)} (Papercuts)`, body, dataLabel);
 }
 
-const css = `:root{color-scheme:light dark;--paper:#f1f4f1;--sheet:#fbfcfb;--ink:#1a2326;--muted:#56646a;--rule:#cdd6d2;--cut:#b3261e;--amber:#8a5a00;--healed:#1b6b58;--focus:#1d5fd1;
---serif:"Iowan Old Style","Palatino Linotype",Palatino,"Book Antiqua",Georgia,serif;--sans:system-ui,-apple-system,"Segoe UI",Roboto,"Helvetica Neue",sans-serif;--mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
-@media (prefers-color-scheme:dark){:root{--paper:#111719;--sheet:#182022;--ink:#e6ecea;--muted:#9bacb0;--rule:#2d3a3d;--cut:#ff7a6e;--amber:#e8aa40;--healed:#52c8aa;--focus:#8bb2ff}}
+const css = `:root{color-scheme:light dark;--bg:#fafaf9;--surface:#f2f2ef;--ink:#18181b;--muted:#5c5c66;--hairline:#e6e6e2;--hairline-strong:#c9c9c2;--status-new:#b42318;--status-reviewing:#9a5b00;--status-resolved:#18634b;--focus:#1d4ed8;
+--sans:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif;--mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+@media (prefers-color-scheme:dark){:root{--bg:#131315;--surface:#1c1c20;--ink:#ececef;--muted:#9898a3;--hairline:#27272c;--hairline-strong:#3d3d45;--status-new:#f97066;--status-reviewing:#eab308;--status-resolved:#34d399;--focus:#7aa2ff}}
 *{box-sizing:border-box}
-body{margin:0;background:var(--paper);color:var(--ink);font:1rem/1.55 var(--sans);-webkit-text-size-adjust:100%}
-a{color:inherit;text-underline-offset:.2em}
-:focus-visible{outline:3px solid var(--focus);outline-offset:2px;border-radius:2px}
-.wrap{max-width:58rem;margin:0 auto;padding:0 1rem}
-.top{padding:1.75rem 0 1rem;display:flex;flex-wrap:wrap;align-items:baseline;gap:.25rem 1.25rem;border-bottom:2px solid var(--ink)}
-.mark{font:italic 700 1.75rem/1 var(--serif);text-decoration:none;letter-spacing:-.01em}
-.tag{margin:0;color:var(--muted);font-size:.9rem}
-main{padding:1.5rem 0 2rem;min-height:60vh}
-h1,h2{font-weight:600;line-height:1.25;margin:0}
-.page-title{font:600 1.5rem/1.2 var(--serif);margin-bottom:1rem}
-.filter ul{list-style:none;margin:0 0 .5rem;padding:0;display:flex;flex-wrap:wrap;gap:.25rem}
-.filter a{display:inline-block;padding:.5rem .9rem;min-height:2.75rem;line-height:1.75rem;text-decoration:none;border:1px solid var(--rule);border-radius:999px;background:var(--sheet)}
-.filter a:hover{border-color:var(--ink)}
-.filter a[aria-current]{background:var(--ink);color:var(--paper);border-color:var(--ink)}
-[data-status=new]{--stitch:var(--cut)}
-[data-status=reviewing]{--stitch:var(--amber)}
-[data-status=resolved]{--stitch:var(--healed)}
-[data-status=new].stitched::before,[data-status=new].badge::before{background:var(--cut)}
-[data-status=reviewing].stitched::before,[data-status=reviewing].badge::before{background:repeating-linear-gradient(to bottom,var(--amber) 0 7px,transparent 7px 11px)}
-[data-status=resolved].stitched::before,[data-status=resolved].badge::before{background:repeating-linear-gradient(to bottom,var(--healed) 0 2px,transparent 2px 5px)}
-.stitched{position:relative;padding-left:1.35rem}
-.stitched::before{content:"";position:absolute;left:0;top:.9rem;bottom:.9rem;width:4px;border-radius:2px}
+html{-webkit-text-size-adjust:100%}
+body{margin:0;background:var(--bg);color:var(--ink);font:1rem/1.6 var(--sans);-webkit-font-smoothing:antialiased}
+a{color:inherit;text-underline-offset:.22em}
+:focus-visible{outline:2px solid var(--focus);outline-offset:3px;border-radius:3px}
+.sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}
+.wrap{max-width:48rem;margin:0 auto;padding:0 clamp(1.25rem,4vw,2.25rem)}
+.top{padding:clamp(1.5rem,3.5vw,2.25rem) 0 1.25rem;display:flex;flex-wrap:wrap;align-items:baseline;justify-content:space-between;gap:.2rem 1.25rem}
+.mark{font:italic 700 1.4rem/1.15 "Iowan Old Style",Palatino,Georgia,serif;letter-spacing:-.015em;text-decoration:none}
+.mark:hover{opacity:.72}
+.tag{margin:0;color:var(--muted);font-size:.85rem}
+main{padding:1.25rem 0 3.5rem;min-height:66vh}
+h1,h2{margin:0;text-wrap:balance;font-weight:600;color:var(--ink)}
+time{font-variant-numeric:tabular-nums}
+.id,.path,code{font-family:var(--mono);font-size:.82em}
+code{background:var(--surface);padding:.1em .35em;border-radius:4px}
+[data-status=new]{--tone:var(--status-new)}
+[data-status=reviewing]{--tone:var(--status-reviewing)}
+[data-status=resolved]{--tone:var(--status-resolved)}
+.badge,.status-current,.banner{display:inline-flex;align-items:center;gap:.45rem}
+.badge::before,.status-current::before,.banner::before{content:"";flex:none;display:inline-block}
+:is(.badge,.status-current,.banner)[data-status=new]::before{width:7px;height:7px;border-radius:999px;background:var(--tone)}
+:is(.badge,.status-current,.banner)[data-status=reviewing]::before{width:7px;height:7px;border-radius:999px;border:1.75px solid var(--tone);background:transparent}
+:is(.badge,.status-current,.banner)[data-status=resolved]::before{width:8px;height:2px;border-radius:1px;background:var(--tone)}
+.list-head{display:flex;flex-wrap:wrap;align-items:baseline;justify-content:space-between;gap:.75rem 1.5rem;padding-bottom:.25rem;border-bottom:1px solid var(--hairline)}
+.page-title{font-size:clamp(1.5rem,3vw,1.75rem);line-height:1.2;letter-spacing:-.028em;padding-bottom:.6rem}
+.filter ul{list-style:none;margin:0;padding:0;display:flex;flex-wrap:wrap;gap:0 1.25rem}
+.filter a{position:relative;display:inline-flex;align-items:center;min-height:2.75rem;padding:.5rem 0;font-size:.9rem;color:var(--muted);text-decoration:none;transition:color .12s ease}
+.filter a:hover{color:var(--ink)}
+.filter a[aria-current]{color:var(--ink);font-weight:600}
+.filter a[aria-current]::after{content:"";position:absolute;left:0;right:0;bottom:-.25rem;height:2px;background:var(--ink)}
 .reports{list-style:none;margin:0;padding:0}
-.report{display:grid;grid-template-columns:1fr auto;gap:.2rem 1rem;padding:1rem 0 1rem 1.35rem;border-bottom:1px solid var(--rule)}
-.report:hover{background:var(--sheet)}
-.summary{font:500 1.2rem/1.35 var(--serif);overflow-wrap:anywhere}
-.summary a{text-decoration:none}
+.report{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:baseline;gap:.3rem 1.25rem;padding:1.1rem 0}
+.report .id{justify-self:end;font-size:.75rem;color:var(--muted)}
+.summary{font-size:1.05rem;font-weight:500;line-height:1.42;letter-spacing:-.012em;overflow-wrap:anywhere}
+.summary a{display:block;padding:.5rem 0 .2rem;margin:-.5rem 0 -.2rem;text-decoration:none}
 .summary a:hover{text-decoration:underline}
-.state{margin:0;font-size:.85rem;font-weight:600;color:var(--stitch);white-space:nowrap;align-self:start}
-.badge{display:inline-flex;align-items:center;gap:.5rem}
-.badge::before{content:"";display:inline-block;width:4px;height:1em;border-radius:2px}
-.meta{grid-column:1/-1;margin:0;display:flex;flex-wrap:wrap;gap:.1rem 1.1rem;color:var(--muted);font-size:.85rem}
-.tool{color:var(--ink);font-weight:600;overflow-wrap:anywhere}
-.id,.path,code{font-family:var(--mono);font-size:.85em}
-.pager{display:flex;justify-content:space-between;align-items:center;margin-top:1.25rem;color:var(--muted)}
-.pager a{padding:.5rem .9rem;border:1px solid var(--rule);border-radius:999px;background:var(--sheet);text-decoration:none;color:var(--ink)}
-.empty,.notice{max-width:36rem;padding:2rem 0}
-.empty h2,.notice h1{font:600 1.4rem/1.3 var(--serif);margin-bottom:.5rem}
-.empty p,.notice p{margin:.5rem 0}
-.button,button{font:inherit;display:inline-block;min-height:2.75rem;padding:.55rem 1rem;border:1px solid var(--ink);border-radius:6px;background:var(--sheet);color:var(--ink);text-decoration:none;cursor:pointer}
-.button:hover,button:hover:not(:disabled){background:var(--ink);color:var(--paper)}
-.note,.none{color:var(--muted);font-size:.9rem}
-.back{margin:0 0 1rem;font-size:.9rem}
-.back a::before{content:"\\2039\\00a0"}
-.banner{margin:0 0 1rem;padding:.6rem .9rem;border:1px solid var(--healed);border-left-width:4px;background:var(--sheet)}
-.detail-head{padding-bottom:1rem;margin-bottom:1.25rem;border-bottom:1px solid var(--rule)}
-.detail-head h1{font:600 clamp(1.5rem,4vw,2.1rem)/1.25 var(--serif);overflow-wrap:anywhere;margin-top:.25rem}
-.cols{display:grid;gap:1.75rem;grid-template-columns:minmax(0,1fr)}
-@media (min-width:52rem){.cols{grid-template-columns:minmax(0,1fr) 17rem}}
-.cols h2{font-size:.95rem;margin-bottom:.6rem;color:var(--muted)}
-.details{margin:0;padding:1rem;background:var(--sheet);border:1px solid var(--rule);border-radius:6px;font:.92rem/1.6 var(--mono);white-space:pre-wrap;overflow-wrap:anywhere;max-width:72ch}
-.side section+section{margin-top:1.5rem}
-.statuses{display:flex;flex-direction:column;gap:.5rem}
-.statuses button{text-align:left}
-.statuses button:disabled{cursor:default;border-style:dashed;border-color:var(--stitch);color:var(--stitch);font-weight:600;background:transparent}
-.facts{margin:0;display:grid;grid-template-columns:auto 1fr;gap:.35rem 1rem;font-size:.9rem}
-.facts dt{color:var(--muted)}
-.facts dd{margin:0;overflow-wrap:anywhere}
-.foot{border-top:1px solid var(--rule);padding:1rem 0 2rem;color:var(--muted);font-size:.8rem}
+.state{justify-self:end;margin:0;font-size:.82rem;font-weight:500;color:var(--tone);white-space:nowrap}
+.meta{margin:0;display:flex;flex-wrap:wrap;align-items:baseline;gap:.2rem 1.1rem;color:var(--muted);font-size:.84rem;line-height:1.45}
+.tool{color:var(--ink);font-weight:500;overflow-wrap:anywhere}
+.pager{display:flex;justify-content:space-between;align-items:center;gap:1rem;margin-top:1.75rem;font-size:.88rem;color:var(--muted)}
+.pager a{display:inline-flex;align-items:center;min-height:2.75rem;padding:.4rem .25rem;color:var(--ink);font-weight:500;text-decoration:none}
+.pager a:hover{text-decoration:underline}
+.page-num{font-variant-numeric:tabular-nums}
+.empty,.notice{max-width:34rem;padding:2.5rem 0}
+.empty h2,.notice h1{font-size:1.35rem;line-height:1.3;letter-spacing:-.02em;margin-bottom:.6rem}
+.empty p,.notice p{margin:.5rem 0;color:var(--muted)}
+.empty .actions{margin-top:1.25rem}
+.button,button{font:inherit;font-size:.875rem;font-weight:500;display:inline-flex;align-items:center;justify-content:center;gap:.45rem;min-height:2.75rem;padding:.5rem .95rem;border:1px solid var(--hairline-strong);border-radius:6px;background:transparent;color:var(--ink);text-decoration:none;cursor:pointer;transition:background-color .12s ease,border-color .12s ease,color .12s ease}
+.button:hover,button:hover:not(:disabled){background:var(--ink);border-color:var(--ink);color:var(--bg)}
+.back{margin:0 0 1.5rem}
+.back a{display:inline-flex;align-items:center;gap:.35rem;min-height:2.75rem;margin:-.5rem 0;font-size:.88rem;color:var(--muted);text-decoration:none;transition:color .12s ease}
+.back a::before{content:"\\2039";font-size:1.1em;line-height:1}
+.back a:hover{color:var(--ink)}
+.banner{display:flex;margin:0 0 1.5rem;padding:.65rem .95rem;border-radius:6px;background:var(--surface);font-size:.88rem;font-weight:500;color:var(--ink)}
+.detail-head h1{font-size:clamp(1.45rem,3.4vw,2rem);line-height:1.24;letter-spacing:-.028em;overflow-wrap:anywhere}
+.detail-head .meta{margin-top:.65rem;font-size:.88rem}
+.status-bar{display:flex;flex-wrap:wrap;align-items:center;gap:.6rem 1.15rem;margin:1.5rem 0 2rem}
+.bar-label{font-size:.82rem;font-weight:500;color:var(--muted)}
+.statuses{display:flex;flex-wrap:wrap;align-items:center;gap:.5rem}
+.status-current:disabled{cursor:default;background:var(--surface);border-color:transparent;color:var(--tone);font-weight:600;padding:.5rem .85rem}
+.detail-body{margin:0 0 2.5rem}
+.details{margin:0;padding:0;background:transparent;border:0;font:1rem/1.65 var(--sans);color:var(--ink);white-space:pre-wrap;overflow-wrap:anywhere;max-width:66ch}
+.note,.none{margin:0;color:var(--muted);font-size:.92rem;line-height:1.6}
+.note{margin-top:1.25rem}
+.detail-foot{padding-top:1.25rem;border-top:1px solid var(--hairline)}
+.facts{margin:0;display:flex;flex-wrap:wrap;gap:.85rem 2.25rem;font-size:.84rem}
+.fact{display:flex;flex-direction:column;gap:.15rem;min-width:0}
+.facts dt{color:var(--muted);font-size:.78rem}
+.facts dd{margin:0;color:var(--ink);overflow-wrap:anywhere}
+.foot{border-top:1px solid var(--hairline);padding:1.25rem 0 2.5rem;color:var(--muted);font-size:.78rem}
 .foot p{margin:0;overflow-wrap:anywhere}
-@media (max-width:30rem){.report{grid-template-columns:1fr}.state{order:-1}}
+@media (max-width:34rem){
+.top{flex-direction:column;gap:.2rem;padding-bottom:.9rem}
+main{padding-top:.9rem;padding-bottom:2.5rem}
+.list-head{flex-direction:column;align-items:stretch;gap:.25rem}
+.page-title{padding-bottom:.25rem}
+.report{padding:1rem 0}
+.report .state{grid-area:1/1;justify-self:start}
+.report .id{grid-area:1/2}
+.report .summary,.report .meta{grid-column:1/-1}
+.status-bar{flex-direction:column;align-items:stretch;gap:.6rem;margin:1.25rem 0 1.75rem}
+.statuses{gap:.45rem}
+.statuses button{flex:1 1 auto}
+.facts{flex-direction:column;gap:.75rem}
+}
+@media (prefers-reduced-motion:reduce){*{transition:none!important}}
 `;
 
 // ---------- HTTP plumbing ----------
