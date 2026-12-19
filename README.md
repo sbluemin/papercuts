@@ -31,7 +31,7 @@ The dashboard does not start automatically when you open Claude Code or file a r
 /papercuts:dashboard
 ```
 
-This starts the local dashboard from the installed plugin (no `git clone` or `npm install` needed) and opens **http://127.0.0.1:4317** (or the URL printed when it starts). Browse the report list, open a receipt to see its details, and set its status to `new`, `reviewing`, or `resolved`. Changes persist after restart.
+This starts the local dashboard from the installed plugin (no `git clone` or `npm install` needed) and opens **http://127.0.0.1:4317** (or the URL printed when it starts). Filter reports by kind and status together. Each count shows how many reports across all pages match that choice with the other filter applied. Open a receipt to see its details, and set its status to `new`, `reviewing`, or `resolved`. Changes persist after restart.
 
 Running the command or asking again reopens the same dashboard. If a browser does not open, follow the printed URL on the machine running Claude Code. To use a different port, stop the running dashboard first and set `PAPERCUTS_PORT` before starting Claude Code (for example, `PAPERCUTS_PORT=4318 claude`).
 
