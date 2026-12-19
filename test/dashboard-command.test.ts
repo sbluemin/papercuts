@@ -59,7 +59,7 @@ const urlOf = (output: string) => {
 };
 
 it('concurrent launches reuse the same dashboard, isolated by data directory', { skip: process.platform === 'win32' }, async t => {
-  const { run, opened } = fixture(t);
+  const { home, run, opened } = fixture(t);
   const results = await Promise.all([run('data one'), run('data one')]);
   const url = urlOf(results[0]);
   assert.equal(urlOf(results[1]), url);
@@ -71,6 +71,10 @@ it('concurrent launches reuse the same dashboard, isolated by data directory', {
   const otherUrl = urlOf(other);
   assert.notEqual(otherUrl, url);
   await assert.rejects(run('data one', false, new URL(otherUrl).port), /already running/);
+  await assert.rejects(exec(process.execPath, [join(root, 'src/dashboard-command.ts'), 'stop', 'extra'], {
+    env: { PAPERCUTS_DATA_DIR: join(home, 'data one') },
+  }), /Usage:/);
+  assert.equal((await fetch(url)).status, 200);
   assert.match(await run('data one', true, 'invalid'), /stopped/);
   await assert.rejects(fetch(url));
   assert.match(await run('data one', true), /No managed/);

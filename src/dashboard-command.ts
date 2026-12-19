@@ -144,7 +144,7 @@ if (action === 'serve' && process.send) {
   }
 } else {
   try {
-    if (process.argv.length > 4 || (action !== undefined && action !== 'stop')) throw new Error('Usage: dashboard-command.ts [stop]');
+    if (process.argv.length > 3 || (action !== undefined && action !== 'stop')) throw new Error('Usage: dashboard-command.ts [stop]');
     await run(action === 'stop');
   } catch (error) {
     console.error((error as Error).message);
