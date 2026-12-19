@@ -5,7 +5,7 @@ const protocolVersions = ['2025-11-25', '2025-06-18'];
 const fields = { tool: 120, summary: 200, details: 4000 } as const;
 const instructions = [
   'Call report_papercut only when the user explicitly asks to record a report, once per request. Do not file reports automatically on tool failures or normal completions.',
-  'Include only the facts needed to describe the issue; omit credentials, personal information, private paths, request IDs, and raw inputs, outputs, or logs.',
+  'Include only the facts needed to describe the issue. Omit credentials, personal information, private paths, request IDs, and raw inputs, outputs, or logs.',
   'Return the PC-... receipt ID from the tool response to the user.',
 ].join(' ');
 const tool = {

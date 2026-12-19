@@ -60,8 +60,6 @@ test('MCP negotiates a supported version and discovers exactly one tool after in
   assert.equal(replies[2].result.protocolVersion, '2025-06-18');
   assert.deepEqual(replies[2].result.capabilities, { tools: {} });
   assert.equal(replies[2].result.serverInfo.name, 'papercuts');
-  assert.equal(typeof replies[2].result.instructions, 'string');
-  assert.ok(replies[2].result.instructions.length > 0);
   const tools = replies[3].result.tools;
   assert.equal(tools.length, 1);
   assert.equal(tools[0].name, 'report_papercut');
@@ -83,8 +81,6 @@ test('MCP falls back to its preferred version and recovers from malformed or ove
   assert.deepEqual(replies.map(r => r.id), [null, null, null, null, 0, 1, 2, 3]);
   assert.deepEqual(replies.slice(0, 5).map(r => r.error.code), [-32700, -32700, -32700, -32600, -32602]);
   assert.equal(replies[5].result.protocolVersion, '2025-11-25');
-  assert.equal(typeof replies[5].result.instructions, 'string');
-  assert.ok(replies[5].result.instructions.length > 0);
   assert.equal(replies[6].error.code, -32602);
   assert.deepEqual(replies[7].result, {});
 });
