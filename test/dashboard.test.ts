@@ -5,6 +5,7 @@ import { request } from 'node:http';
 import { connect } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { after, before, describe, it, mock } from 'node:test';
 import { startDashboard, PAGE_SIZE, type Dashboard } from '../src/dashboard.ts';
 import { openStore, type Store } from '../src/store.ts';
@@ -279,14 +280,207 @@ describe('dashboard', () => {
     }
     assert.deepEqual(store.get(ids.xss), saved);
     const note = '"><script>bad</script>';
+    const comment = 'Fixed <script>alert(3)</script><img src=x onerror=alert(4)>\u202Espoof\u0001end';
     assert.equal((await post(path, { csrf: token, note })).status, 303);
-    store.resolve(ids.xss, { cause: note, resolution: 'A & B', prevention: '<img src=x>' });
+    store.resolve(ids.xss, { completion_comment: comment, cause: note, resolution: 'A & B', prevention: '<img src=x>' });
     const page = await raw(`${base}/reports/${ids.xss}`);
     assert.doesNotMatch(page.body, /<script|<img/);
+    assert.doesNotMatch(page.body, /[\u202A-\u202E\u2066-\u2069\u0001]/);
     assert.match(page.body, /value="&quot;&gt;&lt;script&gt;bad&lt;\/script&gt;"/);
+    assert.ok(page.body.includes('Fixed &lt;script&gt;alert(3)&lt;/script&gt;&lt;img src=x onerror=alert(4)&gt;\uFFFDspoof\uFFFDend'));
     assert.match(page.body, /A &amp; B/);
     assert.match(page.body, /&lt;img src=x&gt;/);
-    assert.doesNotMatch((await raw(base + '/')).body, /A &amp; B|bad&lt;/);
+    assert.doesNotMatch((await raw(base + '/')).body, /A &amp; B|bad&lt;|AI completion comment|spoof/);
+  });
+
+  it('renders improved, no-change, and legacy resolutions distinctly and hides them from the list', async () => {
+    const resDir = join(scratch, 'resolutions');
+    const resStore = openStore(resDir);
+    const unresolved = resStore.create({ tool: 'Search', kind: 'other', summary: 'Still open report' });
+    const improved = resStore.create({ tool: 'Parser', kind: 'failure', summary: 'Empty page crashed parser' });
+    resStore.resolve(improved.id, {
+      completion_comment: 'Handled empty pages and added a CI regression test.',
+      cause: 'Parser treated an empty page as an error.',
+      resolution: 'Returned an empty result instead of throwing.',
+      prevention: 'Added an empty-page regression test to CI.',
+    });
+    const noChange = resStore.create({ tool: 'CLI', kind: 'confusing', summary: 'Flag help looked unclear' });
+    resStore.resolve(noChange.id, {
+      completion_comment: 'Behavior already matches documented flag defaults; no code change needed.',
+    });
+    const reopenedNoChange = resStore.create({ tool: 'Router', kind: 'failure', summary: 'Reopened and closed without changes' });
+    resStore.resolve(reopenedNoChange.id, {
+      completion_comment: 'Fixed null route match.',
+      cause: 'Missing guard on empty route',
+      resolution: 'Added guard and fallback',
+      prevention: 'Route fuzz test in CI',
+    });
+    resStore.setStatus(reopenedNoChange.id, 'new');
+    resStore.resolve(reopenedNoChange.id, {
+      completion_comment: 'Re-checked after reopen; earlier fix still covers the edge case.',
+    });
+    const legacy = resStore.create({ tool: 'Export', kind: 'inefficiency', summary: 'Legacy resolved report' });
+    resStore.resolve(legacy.id, {
+      completion_comment: 'Stale v0.6 comment that legacy re-resolve must clear.',
+      cause: 'Earlier cause',
+      resolution: 'Earlier fix',
+      prevention: 'Earlier guard',
+    });
+    const rawDb = new DatabaseSync(join(resDir, 'reports.sqlite'));
+    try {
+      rawDb.prepare(
+        `UPDATE reports SET status = 'resolved', cause = ?, resolution = ?, prevention = ?, updated_at = ? WHERE id = ?`,
+      ).run('Legacy root cause', 'Legacy fix applied', 'Legacy safeguard added', new Date().toISOString(), legacy.id);
+    } finally {
+      rawDb.close();
+    }
+    assert.equal(resStore.get(legacy.id)?.completion_comment, null);
+    assert.equal(resStore.get(legacy.id)?.completion_outcome, null);
+
+    const resDash = await startDashboard({ store: resStore, port: 0 });
+    try {
+      const resolutionSection = (html: string) => /<section class="resolution"[\s\S]*?<\/section>/.exec(html)?.[0] ?? '';
+
+      // Unresolved report with no resolution fields renders no resolution section.
+      assert.equal(resolutionSection((await raw(`${resDash.url}reports/${unresolved.id}`)).body), '');
+
+      // Improvement resolved: completion comment + postmortem <dl>, no no-change note.
+      const improvedSection = resolutionSection((await raw(`${resDash.url}reports/${improved.id}`)).body);
+      assert.match(improvedSection, /Last recorded resolution/);
+      assert.match(improvedSection, /class="completion-comment"/);
+      assert.ok(improvedSection.includes('>AI completion comment<'));
+      assert.ok(improvedSection.includes('Handled empty pages and added a CI regression test.'));
+      assert.ok(improvedSection.includes('<dl>'));
+      assert.ok(improvedSection.includes('Parser treated an empty page as an error.'));
+      assert.ok(improvedSection.includes('Returned an empty result instead of throwing.'));
+      assert.ok(improvedSection.includes('Added an empty-page regression test to CI.'));
+      assert.doesNotMatch(improvedSection, /No earlier fix was recorded\.|Earlier fix record preserved below\./);
+
+      // Initial no-change resolved: "(no changes)" label + short note, no <dl> inside .resolution.
+      const noChangeSection = resolutionSection((await raw(`${resDash.url}reports/${noChange.id}`)).body);
+      assert.ok(noChangeSection.includes('>AI completion comment (no changes)<'));
+      assert.ok(noChangeSection.includes('Behavior already matches documented flag defaults; no code change needed.'));
+      assert.ok(noChangeSection.includes('No earlier fix was recorded.'));
+      assert.ok(!noChangeSection.includes('<dl>'));
+
+      // Previously improved -> reopened -> no-change resolved: distinguishes latest no-change comment from preserved fix record.
+      const reopenedSection = resolutionSection((await raw(`${resDash.url}reports/${reopenedNoChange.id}`)).body);
+      assert.ok(reopenedSection.includes('>AI completion comment (no changes)<'));
+      assert.ok(reopenedSection.includes('Re-checked after reopen; earlier fix still covers the edge case.'));
+      const preservedNote = 'Earlier fix record preserved below.';
+      assert.ok(reopenedSection.includes(preservedNote));
+      assert.ok(reopenedSection.indexOf(preservedNote) < reopenedSection.indexOf('<dl>'));
+      assert.ok(reopenedSection.includes('Missing guard on empty route'));
+      assert.ok(reopenedSection.includes('Added guard and fallback'));
+      assert.ok(reopenedSection.includes('Route fuzz test in CI'));
+      assert.ok(!reopenedSection.includes('No earlier fix was recorded.'));
+
+      // Legacy 0.4.0/0.5.0 re-resolve: stale comment cleared by trigger, renders postmortem <dl> only.
+      const legacySection = resolutionSection((await raw(`${resDash.url}reports/${legacy.id}`)).body);
+      assert.doesNotMatch(legacySection, /AI completion comment|completion-comment|Stale v0\.6 comment|No earlier fix was recorded\.|Earlier fix record preserved below\./);
+      assert.ok(legacySection.includes('<dl>'));
+      assert.ok(legacySection.includes('Legacy root cause'));
+      assert.ok(legacySection.includes('Legacy fix applied'));
+      assert.ok(legacySection.includes('Legacy safeguard added'));
+
+      // List view omits all completion comments and postmortem fields.
+      const list = await raw(resDash.url);
+      assert.ok(list.body.includes('Empty page crashed parser'));
+      assert.ok(list.body.includes('Flag help looked unclear'));
+      assert.ok(list.body.includes('Reopened and closed without changes'));
+      assert.ok(list.body.includes('Legacy resolved report'));
+      assert.doesNotMatch(list.body, /Handled empty pages|Behavior already matches|Re-checked after reopen|Parser treated|Missing guard|Legacy root cause|AI completion comment|No earlier fix was recorded\.|Earlier fix record preserved below\./);
+    } finally {
+      await resDash.close();
+      resStore.close();
+    }
+  });
+
+  it('escapes HTML and neutralizes bidi and control characters in no-change completion comments', async () => {
+    const xssDir = join(scratch, 'comment-xss');
+    const xssStore = openStore(xssDir);
+    const rep = xssStore.create({ tool: 'Viewer', kind: 'other', summary: 'Comment safety check' });
+    xssStore.resolve(rep.id, {
+      completion_comment: '<script>xss()</script><img src=x onerror=1>\u2066bidi\u2069\u202Ectrl\u0007\u007Fok',
+    });
+    const xssDash = await startDashboard({ store: xssStore, port: 0 });
+    try {
+      const page = await raw(`${xssDash.url}reports/${rep.id}`);
+      assert.equal(page.status, 200);
+      assert.doesNotMatch(page.body, /<script|<img/);
+      assert.doesNotMatch(page.body, /[\u202A-\u202E\u2066-\u2069\u0007\u007F]/);
+      assert.ok(page.body.includes('AI completion comment (no changes)'));
+      assert.ok(page.body.includes('&lt;script&gt;xss()&lt;/script&gt;&lt;img src=x onerror=1&gt;\uFFFDbidi\uFFFD\uFFFDctrl\uFFFD\uFFFDok'));
+    } finally {
+      await xssDash.close();
+      xssStore.close();
+    }
+  });
+
+  it('preserves completion_comment, postmortem fields, and human_note across manual status changes', async () => {
+    const keepDir = join(scratch, 'preserve');
+    const keepStore = openStore(keepDir);
+    const full = keepStore.create({ tool: 'Builder', kind: 'failure', summary: 'Full resolution preservation' });
+    const noChange = keepStore.create({ tool: 'Builder', kind: 'other', summary: 'No-change preservation' });
+    const keepDash = await startDashboard({ store: keepStore, port: 0 });
+    const keepOrigin = keepDash.url.slice(0, -1);
+    const postKeep = (path: string, fields: Record<string, string>) =>
+      raw(keepOrigin + path, {
+        method: 'POST',
+        headers: { origin: keepOrigin, 'content-type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams(fields).toString(),
+      });
+    try {
+      const token = tokenOf((await raw(`${keepDash.url}reports/${full.id}`)).body);
+      assert.equal((await postKeep(`/reports/${full.id}/note`, { csrf: token, note: 'Keep this reviewer note' })).status, 303);
+      keepStore.resolve(full.id, {
+        completion_comment: 'Patched builder cache invalidation.',
+        cause: 'Stale cache key',
+        resolution: 'Included config hash in key',
+        prevention: 'Added cache invalidation test',
+      });
+
+      assert.equal((await postKeep(`/reports/${noChange.id}/note`, { csrf: token, note: 'No-change reviewer note' })).status, 303);
+      keepStore.resolve(noChange.id, {
+        completion_comment: 'Confirmed expected behavior; no code changes required.',
+      });
+
+      for (const nextStatus of ['new', 'reviewing', 'resolved'] as const) {
+        assert.equal((await postKeep(`/reports/${full.id}/status`, { csrf: token, status: nextStatus })).status, 303);
+        const rec = keepStore.get(full.id);
+        assert.equal(rec?.status, nextStatus);
+        assert.equal(rec?.human_note, 'Keep this reviewer note');
+        assert.equal(rec?.completion_comment, 'Patched builder cache invalidation.');
+        assert.equal(rec?.completion_outcome, 'improved');
+        assert.equal(rec?.cause, 'Stale cache key');
+        assert.equal(rec?.resolution, 'Included config hash in key');
+        assert.equal(rec?.prevention, 'Added cache invalidation test');
+        const html = (await raw(`${keepDash.url}reports/${full.id}`)).body;
+        assert.ok(html.includes('Keep this reviewer note'));
+        assert.ok(html.includes('Patched builder cache invalidation.'));
+        assert.ok(html.includes('Stale cache key'));
+        assert.ok(html.includes('Included config hash in key'));
+        assert.ok(html.includes('Added cache invalidation test'));
+
+        assert.equal((await postKeep(`/reports/${noChange.id}/status`, { csrf: token, status: nextStatus })).status, 303);
+        const nc = keepStore.get(noChange.id);
+        assert.equal(nc?.status, nextStatus);
+        assert.equal(nc?.human_note, 'No-change reviewer note');
+        assert.equal(nc?.completion_comment, 'Confirmed expected behavior; no code changes required.');
+        assert.equal(nc?.completion_outcome, 'no_change');
+        assert.equal(nc?.cause, null);
+        assert.equal(nc?.resolution, null);
+        assert.equal(nc?.prevention, null);
+        const ncHtml = (await raw(`${keepDash.url}reports/${noChange.id}`)).body;
+        assert.ok(ncHtml.includes('No-change reviewer note'));
+        assert.ok(ncHtml.includes('AI completion comment (no changes)'));
+        assert.ok(ncHtml.includes('Confirmed expected behavior; no code changes required.'));
+        assert.ok(ncHtml.includes('No earlier fix was recorded.'));
+      }
+    } finally {
+      await keepDash.close();
+      keepStore.close();
+    }
   });
 
   it('shows friendly empty states for an empty database and an empty filter', async () => {

@@ -157,13 +157,22 @@ function renderDetail(r: Report, csrf: string, saved: Status | 'note' | null, da
   const details = shown === null || shown.trim() === ''
     ? '<p class="none">No details were included with this report.</p>'
     : `<pre class="details">${esc(shown.slice(0, MAX_DETAILS_SHOWN))}</pre>${shown.length > MAX_DETAILS_SHOWN ? `<p class="note">Showing the first ${MAX_DETAILS_SHOWN.toLocaleString('en-US')} of ${shown.length.toLocaleString('en-US')} characters.</p>` : ''}`;
-  const record = r.cause === null ? '' : `<section class="resolution" aria-labelledby="resolution-h">
-<h2 id="resolution-h">Last recorded resolution</h2>
+  const hasPostmortem = r.cause !== null || r.resolution !== null || r.prevention !== null;
+  const noChange = r.completion_comment !== null && r.completion_outcome === 'no_change';
+  const commentBlock = r.completion_comment === null ? '' : `
+<p class="completion-comment"><span class="field-label">${noChange ? 'AI completion comment (no changes)' : 'AI completion comment'}</span><span class="details">${text(r.completion_comment)}</span></p>`;
+  const outcomeNote = r.completion_comment === null ? ''
+    : !hasPostmortem ? '\n<p class="note">No earlier fix was recorded.</p>'
+    : noChange ? '\n<p class="note">Earlier fix record preserved below.</p>'
+    : '';
+  const postmortemBlock = !hasPostmortem ? '' : `
 <dl>
-<dt>Cause</dt><dd class="details">${text(r.cause)}</dd>
-<dt>Corrective action</dt><dd class="details">${text(r.resolution)}</dd>
-<dt>Recurrence prevention</dt><dd class="details">${text(r.prevention)}</dd>
-</dl>
+<dt>Cause</dt><dd class="details">${text(r.cause ?? '')}</dd>
+<dt>Corrective action</dt><dd class="details">${text(r.resolution ?? '')}</dd>
+<dt>Recurrence prevention</dt><dd class="details">${text(r.prevention ?? '')}</dd>
+</dl>`;
+  const record = r.completion_comment === null && !hasPostmortem ? '' : `<section class="resolution" aria-labelledby="resolution-h">
+<h2 id="resolution-h">Last recorded resolution</h2>${commentBlock}${outcomeNote}${postmortemBlock}
 </section>`;
   const buttons = statuses.map(s => s === st
     ? `<button type="button" disabled aria-current="true" class="status-current" data-status="${s}">${esc(statusLabel[s])}</button>`
@@ -299,6 +308,9 @@ code{background:var(--surface);padding:.1em .35em;border-radius:4px}
 .human-note h2,.resolution h2{font-size:1.12rem;letter-spacing:-.01em}
 .resolution dl{margin:0}
 .resolution dt{margin:1rem 0 .2rem;font-size:.85rem;font-weight:600;color:var(--muted)}
+.completion-comment{margin:1rem 0 0;padding:.75rem .95rem;border-radius:6px;background:var(--surface)}
+.completion-comment .field-label{display:block;margin:0 0 .2rem;font-size:.85rem;font-weight:600;color:var(--muted)}
+.completion-comment .details{display:block}
 .detail-foot{padding-top:1.25rem;border-top:1px solid var(--hairline)}
 .facts{margin:0;display:flex;flex-wrap:wrap;gap:.85rem 2.25rem;font-size:.84rem}
 .fact{display:flex;flex-direction:column;gap:.15rem;min-width:0}

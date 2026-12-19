@@ -6,15 +6,21 @@ import { DatabaseSync } from 'node:sqlite';
 
 export const kinds = ['failure', 'inefficiency', 'confusing', 'missing', 'other'] as const;
 export const statuses = ['new', 'reviewing', 'resolved'] as const;
+export const completionOutcomes = ['improved', 'no_change'] as const;
 export type Kind = typeof kinds[number];
 export type Status = typeof statuses[number];
+export type CompletionOutcome = typeof completionOutcomes[number];
 export type ReportInput = { tool: string; kind: Kind; summary: string; details?: string };
 type ReportSummary = { id: string; tool: string; kind: Kind; summary: string; status: Status; created_at: string; updated_at: string };
 
-export type Resolution = { cause: string; resolution: string; prevention: string };
+export type Resolution =
+  | { completion_comment: string; cause: string; resolution: string; prevention: string }
+  | { completion_comment: string; cause?: undefined; resolution?: undefined; prevention?: undefined };
 export type Report = ReportSummary & {
   details: string | null;
   human_note: string | null;
+  completion_comment: string | null;
+  completion_outcome: CompletionOutcome | null;
   cause: string | null;
   resolution: string | null;
   prevention: string | null;
@@ -54,6 +60,20 @@ export function openStore(dir = process.env.PAPERCUTS_DATA_DIR ?? join(homedir()
         ALTER TABLE reports ADD COLUMN prevention TEXT;
         PRAGMA user_version = 3;`);
     }
+    // Keep version 3 readable by running 0.4.0 and 0.5.0 sessions.
+    const columns = db.prepare('PRAGMA table_info(reports)').all().map(column => column.name);
+    if (!columns.includes('completion_comment')) {
+      db.exec('ALTER TABLE reports ADD COLUMN completion_comment TEXT;');
+    }
+    if (!columns.includes('completion_outcome')) {
+      db.exec("ALTER TABLE reports ADD COLUMN completion_outcome TEXT CHECK (completion_outcome IN ('improved','no_change'));");
+    }
+    db.exec(`CREATE TRIGGER IF NOT EXISTS reports_clear_stale_completion
+      AFTER UPDATE OF cause, resolution, prevention ON reports
+      WHEN NEW.completion_comment IS NOT NULL OR NEW.completion_outcome IS NOT NULL
+      BEGIN
+        UPDATE reports SET completion_comment = NULL, completion_outcome = NULL WHERE id = NEW.id;
+      END;`);
     db.exec('COMMIT');
   } catch (error) {
     db.close();
@@ -70,13 +90,17 @@ export function openStore(dir = process.env.PAPERCUTS_DATA_DIR ?? join(homedir()
   const counts = db.prepare('SELECT status, kind, count(*) AS total FROM reports GROUP BY status, kind');
   const update = db.prepare('UPDATE reports SET status = ?, updated_at = ? WHERE id = ?');
   const updateNote = db.prepare('UPDATE reports SET human_note = ?, updated_at = ? WHERE id = ?');
-  const resolve = db.prepare(`UPDATE reports SET status = 'resolved', cause = ?, resolution = ?, prevention = ?, updated_at = ?
-    WHERE id = ?`);
+  const resolveWithFix = db.prepare(`UPDATE reports SET status = 'resolved', cause = ?, resolution = ?, prevention = ?,
+    updated_at = ? WHERE id = ?`);
+  const setImprovement = db.prepare("UPDATE reports SET completion_comment = ?, completion_outcome = 'improved' WHERE id = ?");
+  const resolveWithoutFix = db.prepare(`UPDATE reports SET status = 'resolved', completion_comment = ?,
+    completion_outcome = 'no_change', updated_at = ? WHERE id = ?`);
   return {
     create(input: ReportInput): Report {
       const timestamp = new Date().toISOString();
       const report: Report = {
-        ...input, details: input.details ?? null, human_note: null, cause: null, resolution: null, prevention: null,
+        ...input, details: input.details ?? null, human_note: null, completion_comment: null, completion_outcome: null,
+        cause: null, resolution: null, prevention: null,
         id: `PC-${randomUUID()}`, status: 'new', created_at: timestamp, updated_at: timestamp,
       };
       insert.run(report.id, report.tool, report.kind, report.summary, report.details, report.status, timestamp, timestamp);
@@ -103,7 +127,24 @@ export function openStore(dir = process.env.PAPERCUTS_DATA_DIR ?? join(homedir()
       return updateNote.run(note, new Date().toISOString(), id).changes === 1;
     },
     resolve(id: string, record: Resolution): boolean {
-      return resolve.run(record.cause, record.resolution, record.prevention, new Date().toISOString(), id).changes === 1;
+      if (record.cause === undefined) {
+        return resolveWithoutFix.run(record.completion_comment, new Date().toISOString(), id).changes === 1;
+      }
+      // The legacy compatibility trigger clears completion data on every fix update, even for identical text.
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        const result = resolveWithFix.run(record.cause, record.resolution, record.prevention, new Date().toISOString(), id);
+        if (result.changes !== 1) {
+          db.exec('ROLLBACK');
+          return false;
+        }
+        setImprovement.run(record.completion_comment, id);
+        db.exec('COMMIT');
+        return true;
+      } catch (error) {
+        db.exec('ROLLBACK');
+        throw error;
+      }
     },
     close(): void { db.close(); },
   };
