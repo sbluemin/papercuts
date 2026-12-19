@@ -35,7 +35,7 @@ This starts the local dashboard from the installed plugin (no `git clone` or `np
 
 Running the command or asking again reopens the same dashboard. If a browser does not open, follow the printed URL on the machine running Claude Code. To use a different port, stop the running dashboard first and set `PAPERCUTS_PORT` before starting Claude Code (for example, `PAPERCUTS_PORT=4318 claude`).
 
-To stop the background dashboard server, run the manual command (Claude will not stop it on its own):
+To stop the background dashboard server, run the manual command (Claude cannot invoke the `dashboard-stop` skill):
 
 ```text
 /papercuts:dashboard-stop
