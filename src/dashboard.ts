@@ -104,7 +104,7 @@ function renderList(rows: Row[], status: Status | null, page: number, hasMore: b
       const st: Status = isStatus(r.status) ? r.status : 'new';
       const summary = text(r.summary);
       const head = isReportId(r.id) ? `<a href="/reports/${esc(encodeURIComponent(r.id))}">${summary}</a>` : summary;
-      return `<li class="report stitched" data-status="${st}"><div class="report-top"><h2 class="summary">${head}</h2><p class="state badge" data-status="${st}">${esc(statusLabel[st])}</p></div><p class="meta"><span class="tool">${text(r.tool)}</span><span>${label(kindLabel, r.kind)}</span>${when(r.created_at)}<span class="id">${text(r.id.slice(0, 11))}</span></p></li>`;
+      return `<li class="report stitched" data-status="${st}"><h2 class="summary">${head}</h2><p class="state badge" data-status="${st}">${esc(statusLabel[st])}</p><p class="meta"><span class="tool">${text(r.tool)}</span><span>${label(kindLabel, r.kind)}</span>${when(r.created_at)}</p><span class="id">${text(r.id.slice(0, 11))}</span></li>`;
     }).join('')}</ol>`;
   }
   const pager = page > 1 || hasMore
@@ -121,13 +121,13 @@ function renderDetail(r: Report, csrf: string, saved: Status | null, dataLabel: 
     : `<pre class="details">${esc(shown.slice(0, MAX_DETAILS_SHOWN))}</pre>${shown.length > MAX_DETAILS_SHOWN ? `<p class="note">Showing the first ${MAX_DETAILS_SHOWN.toLocaleString('en-US')} of ${shown.length.toLocaleString('en-US')} characters.</p>` : ''}`;
   const buttons = statuses.map(s => s === st
     ? `<button type="button" disabled aria-current="true" class="status-current" data-status="${s}">${esc(statusLabel[s])}</button>`
-    : `<button type="submit" name="status" value="${s}" class="status-action" data-status="${s}">${s === 'resolved' ? 'Mark resolved' : s === 'reviewing' ? 'Start reviewing' : 'Reopen as new'}</button>`).join('');
+    : `<button type="submit" name="status" value="${s}" data-status="${s}">${s === 'resolved' ? 'Mark resolved' : s === 'reviewing' ? 'Start reviewing' : 'Reopen as new'}</button>`).join('');
   const body = `<nav class="back" aria-label="Back"><a href="/">All reports</a></nav>
 ${saved ? `<p class="banner" role="status" data-status="${saved}">Status changed to ${esc(statusLabel[saved])}.</p>` : ''}
-<article class="detail">
-<header class="detail-head" data-status="${st}">
+<article>
+<header class="detail-head">
 <h1>${text(r.summary)}</h1>
-<p class="meta"><span class="tool">${text(r.tool)}</span><span>${label(kindLabel, r.kind)}</span>${when(r.created_at)}</p>
+<p class="meta"><span class="tool"><span class="sr-only">Tool </span>${text(r.tool)}</span><span><span class="sr-only">Kind </span>${label(kindLabel, r.kind)}</span><span><span class="sr-only">Reported </span>${when(r.created_at)}</span></p>
 </header>
 <section class="status-bar" aria-labelledby="status-h">
 <h2 id="status-h" class="bar-label">Status</h2>
@@ -139,7 +139,7 @@ ${details}
 </section>
 <footer class="detail-foot" aria-labelledby="facts-h">
 <h2 id="facts-h" class="sr-only">About this report</h2>
-<dl class="facts"><div class="fact"><dt>Updated</dt><dd>${when(r.updated_at)}</dd></div><div class="fact fact-id"><dt>Report ID</dt><dd class="id">${text(r.id)}</dd></div></dl>
+<dl class="facts"><div class="fact"><dt>Updated</dt><dd>${when(r.updated_at)}</dd></div><div class="fact"><dt>Report ID</dt><dd class="id">${text(r.id)}</dd></div></dl>
 </footer>
 </article>`;
   return shell(`${clean(r.summary).slice(0, 80)} (Papercuts)`, body, dataLabel);
@@ -156,11 +156,11 @@ a{color:inherit;text-underline-offset:.22em}
 .sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}
 .wrap{max-width:48rem;margin:0 auto;padding:0 clamp(1.25rem,4vw,2.25rem)}
 .top{padding:clamp(1.5rem,3.5vw,2.25rem) 0 1.25rem;display:flex;flex-wrap:wrap;align-items:baseline;justify-content:space-between;gap:.2rem 1.25rem}
-.mark{font-size:.95rem;font-weight:600;letter-spacing:-.015em;text-decoration:none}
+.mark{font:italic 700 1.4rem/1.15 "Iowan Old Style",Palatino,Georgia,serif;letter-spacing:-.015em;text-decoration:none}
 .mark:hover{opacity:.72}
 .tag{margin:0;color:var(--muted);font-size:.85rem}
 main{padding:1.25rem 0 3.5rem;min-height:66vh}
-h1,h2{margin:0;font-weight:600;color:var(--ink)}
+h1,h2{margin:0;text-wrap:balance;font-weight:600;color:var(--ink)}
 time{font-variant-numeric:tabular-nums}
 .id,.path,code{font-family:var(--mono);font-size:.82em}
 code{background:var(--surface);padding:.1em .35em;border-radius:4px}
@@ -169,9 +169,9 @@ code{background:var(--surface);padding:.1em .35em;border-radius:4px}
 [data-status=resolved]{--tone:var(--status-resolved)}
 .badge,.status-current,.banner{display:inline-flex;align-items:center;gap:.45rem}
 .badge::before,.status-current::before,.banner::before{content:"";flex:none;display:inline-block}
-[data-status=new].badge::before,[data-status=new].status-current::before,[data-status=new].banner::before{width:7px;height:7px;border-radius:999px;background:var(--tone)}
-[data-status=reviewing].badge::before,[data-status=reviewing].status-current::before,[data-status=reviewing].banner::before{width:7px;height:7px;border-radius:999px;border:1.75px solid var(--tone);background:transparent}
-[data-status=resolved].badge::before,[data-status=resolved].status-current::before,[data-status=resolved].banner::before{width:8px;height:2px;border-radius:1px;background:var(--tone)}
+:is(.badge,.status-current,.banner)[data-status=new]::before{width:7px;height:7px;border-radius:999px;background:var(--tone)}
+:is(.badge,.status-current,.banner)[data-status=reviewing]::before{width:7px;height:7px;border-radius:999px;border:1.75px solid var(--tone);background:transparent}
+:is(.badge,.status-current,.banner)[data-status=resolved]::before{width:8px;height:2px;border-radius:1px;background:var(--tone)}
 .list-head{display:flex;flex-wrap:wrap;align-items:baseline;justify-content:space-between;gap:.75rem 1.5rem;padding-bottom:.25rem;border-bottom:1px solid var(--hairline)}
 .page-title{font-size:clamp(1.5rem,3vw,1.75rem);line-height:1.2;letter-spacing:-.028em;padding-bottom:.6rem}
 .filter ul{list-style:none;margin:0;padding:0;display:flex;flex-wrap:wrap;gap:0 1.25rem}
@@ -180,17 +180,14 @@ code{background:var(--surface);padding:.1em .35em;border-radius:4px}
 .filter a[aria-current]{color:var(--ink);font-weight:600}
 .filter a[aria-current]::after{content:"";position:absolute;left:0;right:0;bottom:-.25rem;height:2px;background:var(--ink)}
 .reports{list-style:none;margin:0;padding:0}
-.report{position:relative;padding:1.15rem .75rem;margin:0 -.75rem;border-bottom:1px solid var(--hairline);border-radius:8px;transition:background-color .12s ease}
-.report:hover{background:var(--surface)}
-.report-top{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:baseline;gap:.35rem 1.25rem}
+.report{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:baseline;gap:.3rem 1.25rem;padding:1.1rem 0}
+.report .id{justify-self:end;font-size:.75rem;color:var(--muted)}
 .summary{font-size:1.05rem;font-weight:500;line-height:1.42;letter-spacing:-.012em;overflow-wrap:anywhere}
-.summary a{text-decoration:none}
-.summary a::after{content:"";position:absolute;inset:0;border-radius:8px}
-.summary a:hover{text-decoration:none}
-.state{margin:0;font-size:.82rem;font-weight:500;color:var(--tone);white-space:nowrap}
-.meta{margin:.4rem 0 0;display:flex;flex-wrap:wrap;align-items:baseline;gap:.2rem 1.1rem;color:var(--muted);font-size:.84rem;line-height:1.45}
+.summary a{display:block;padding:.5rem 0 .2rem;margin:-.5rem 0 -.2rem;text-decoration:none}
+.summary a:hover{text-decoration:underline}
+.state{justify-self:end;margin:0;font-size:.82rem;font-weight:500;color:var(--tone);white-space:nowrap}
+.meta{margin:0;display:flex;flex-wrap:wrap;align-items:baseline;gap:.2rem 1.1rem;color:var(--muted);font-size:.84rem;line-height:1.45}
 .tool{color:var(--ink);font-weight:500;overflow-wrap:anywhere}
-.meta .id{margin-left:auto;opacity:.85}
 .pager{display:flex;justify-content:space-between;align-items:center;gap:1rem;margin-top:1.75rem;font-size:.88rem;color:var(--muted)}
 .pager a{display:inline-flex;align-items:center;min-height:2.75rem;padding:.4rem .25rem;color:var(--ink);font-weight:500;text-decoration:none}
 .pager a:hover{text-decoration:underline}
@@ -198,7 +195,7 @@ code{background:var(--surface);padding:.1em .35em;border-radius:4px}
 .empty,.notice{max-width:34rem;padding:2.5rem 0}
 .empty h2,.notice h1{font-size:1.35rem;line-height:1.3;letter-spacing:-.02em;margin-bottom:.6rem}
 .empty p,.notice p{margin:.5rem 0;color:var(--muted)}
-.actions{margin-top:1.25rem}
+.empty .actions{margin-top:1.25rem}
 .button,button{font:inherit;font-size:.875rem;font-weight:500;display:inline-flex;align-items:center;justify-content:center;gap:.45rem;min-height:2.75rem;padding:.5rem .95rem;border:1px solid var(--hairline-strong);border-radius:6px;background:transparent;color:var(--ink);text-decoration:none;cursor:pointer;transition:background-color .12s ease,border-color .12s ease,color .12s ease}
 .button:hover,button:hover:not(:disabled){background:var(--ink);border-color:var(--ink);color:var(--bg)}
 .back{margin:0 0 1.5rem}
@@ -208,12 +205,12 @@ code{background:var(--surface);padding:.1em .35em;border-radius:4px}
 .banner{display:flex;margin:0 0 1.5rem;padding:.65rem .95rem;border-radius:6px;background:var(--surface);font-size:.88rem;font-weight:500;color:var(--ink)}
 .detail-head h1{font-size:clamp(1.45rem,3.4vw,2rem);line-height:1.24;letter-spacing:-.028em;overflow-wrap:anywhere}
 .detail-head .meta{margin-top:.65rem;font-size:.88rem}
-.status-bar{display:flex;flex-wrap:wrap;align-items:center;gap:.6rem 1.15rem;margin:1.5rem 0 2rem;padding:1rem 0;border-top:1px solid var(--hairline);border-bottom:1px solid var(--hairline)}
+.status-bar{display:flex;flex-wrap:wrap;align-items:center;gap:.6rem 1.15rem;margin:1.5rem 0 2rem}
 .bar-label{font-size:.82rem;font-weight:500;color:var(--muted)}
 .statuses{display:flex;flex-wrap:wrap;align-items:center;gap:.5rem}
 .status-current:disabled{cursor:default;background:var(--surface);border-color:transparent;color:var(--tone);font-weight:600;padding:.5rem .85rem}
 .detail-body{margin:0 0 2.5rem}
-.details{margin:0;padding:0;background:transparent;border:0;font:1rem/1.75 var(--sans);color:var(--ink);white-space:pre-wrap;overflow-wrap:anywhere;max-width:66ch}
+.details{margin:0;padding:0;background:transparent;border:0;font:1rem/1.65 var(--sans);color:var(--ink);white-space:pre-wrap;overflow-wrap:anywhere;max-width:66ch}
 .note,.none{margin:0;color:var(--muted);font-size:.92rem;line-height:1.6}
 .note{margin-top:1.25rem}
 .detail-foot{padding-top:1.25rem;border-top:1px solid var(--hairline)}
@@ -228,12 +225,12 @@ code{background:var(--surface);padding:.1em .35em;border-radius:4px}
 main{padding-top:.9rem;padding-bottom:2.5rem}
 .list-head{flex-direction:column;align-items:stretch;gap:.25rem}
 .page-title{padding-bottom:.25rem}
-.report{margin:0 -.5rem;padding:1rem .5rem}
-.report-top{grid-template-columns:1fr;gap:.3rem}
-.state{order:-1}
-.meta .id{margin-left:0}
-.status-bar{flex-direction:column;align-items:stretch;gap:.6rem;margin:1.25rem 0 1.75rem;padding:.9rem 0}
-.statuses{display:flex;flex-wrap:wrap;gap:.45rem}
+.report{padding:1rem 0}
+.report .state{grid-area:1/1;justify-self:start}
+.report .id{grid-area:1/2}
+.report .summary,.report .meta{grid-column:1/-1}
+.status-bar{flex-direction:column;align-items:stretch;gap:.6rem;margin:1.25rem 0 1.75rem}
+.statuses{gap:.45rem}
 .statuses button{flex:1 1 auto}
 .facts{flex-direction:column;gap:.75rem}
 }
