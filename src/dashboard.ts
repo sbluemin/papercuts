@@ -1,15 +1,17 @@
-// Papercuts local dashboard: a loopback-only, script-free web UI over the shared report store.
+// Papercuts local dashboard: a loopback-only web UI over the shared report store.
 //
 //   POST /reports/<id>/note     edit the human note (same protections as status)
 //   GET  /                      list (?status=…, ?kind=…, ?page=N)
 //   GET  /reports/<id>          detail + manual status change
 //   POST /reports/<id>/status   change status (same-origin form, CSRF token required)
+//   GET  /assets/dashboard.js   optional in-place updates and save feedback
 //   GET  /assets/dashboard.css  stylesheet; nothing is loaded from other origins
 //   GET  /favicon.svg           vector tab icon (and /favicon.ico fallback)
 //
 // Run: `node src/dashboard.ts` (PAPERCUTS_PORT, default 4317, 0 = any free port;
 // PAPERCUTS_DATA_DIR selects the report database, default ~/.papercuts).
 import { randomBytes, timingSafeEqual } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { homedir } from 'node:os';
@@ -22,6 +24,7 @@ const MAX_PAGE = 1000;
 const MAX_BODY = 1024;
 const MAX_NOTE = 200;
 const MAX_DETAILS_SHOWN = 20_000;
+const client = readFileSync(new URL('./dashboard-client.js', import.meta.url));
 const HOST = '127.0.0.1';
 
 export type DashboardOptions = {
@@ -88,7 +91,7 @@ function filters({ status, kind }: ListView, counts: ReturnType<Store['counts']>
 <nav class="filter kinds" aria-label="Filter by kind"><ul>${byKind}</ul></nav>`;
 }
 
-function shell(title: string, body: string, dataLabel: string): string {
+function shell(title: string, body: string, dataLabel: string, live = true): string {
   return `<!doctype html>
 <html lang="en">
 <head>
@@ -99,6 +102,7 @@ function shell(title: string, body: string, dataLabel: string): string {
 <link rel="icon" href="/favicon.ico" sizes="32x32">
 <link rel="icon" href="/favicon.svg" type="image/svg+xml">
 <link rel="stylesheet" href="/assets/dashboard.css">
+${live ? '<script defer src="/assets/dashboard.js"></script>' : ''}
 </head>
 <body>
 <div class="wrap">
@@ -106,6 +110,7 @@ function shell(title: string, body: string, dataLabel: string): string {
 <a class="mark" href="/">Papercuts</a>
 <p class="tag">Friction your tools ran into, saved on this machine.</p>
 </header>
+<div id="connection" class="feedback" role="alert"></div>
 <main>
 ${body}
 </main>
@@ -118,7 +123,7 @@ ${body}
 }
 
 function notice(title: string, message: string, dataLabel: string, action = '<a class="button" href="/">All reports</a>') {
-  return shell(title, `<section class="notice"><h1>${text(title)}</h1><p>${text(message)}</p><p>${action}</p></section>`, dataLabel);
+  return shell(title, `<section class="notice"><h1>${text(title)}</h1><p>${text(message)}</p><p>${action}</p></section>`, dataLabel, false);
 }
 
 function renderList(store: Store, view: ListView, dataLabel: string): string {
@@ -129,7 +134,7 @@ function renderList(store: Store, view: ListView, dataLabel: string): string {
   let content: string;
   if (rows.length === 0) {
     if (page === 1 && !status && !kind) {
-      content = `<div class="empty"><h2>No reports yet</h2><p>Reports show up here after a tool call to <code>report_papercut</code>. In Claude Code, ask Claude to report a papercut when a tool gets in your way, then reload this page.</p></div>`;
+      content = `<div class="empty"><h2>No reports yet</h2><p>Reports show up here after a tool call to <code>report_papercut</code>. In Claude Code, ask Claude to report a papercut when a tool gets in your way.</p></div>`;
     } else {
       const title = page > 1 ? 'Nothing on this page' : status && !kind ? `No ${statusLabel[status].toLowerCase()} reports` : 'No matching reports';
       const hint = page > 1 ? 'This page is past the last report.' : 'Try another kind or status.';
@@ -178,7 +183,7 @@ function renderDetail(r: Report, csrf: string, saved: Status | 'note' | null, da
     ? `<button type="button" disabled aria-current="true" class="status-current" data-status="${s}">${esc(statusLabel[s])}</button>`
     : `<button type="submit" name="status" value="${s}" data-status="${s}">${s === 'resolved' ? 'Mark resolved' : s === 'reviewing' ? 'Start reviewing' : 'Reopen as new'}</button>`).join('');
   const body = `<nav class="back" aria-label="Back"><a href="/${suffix}">${query ? 'Back to reports' : 'All reports'}</a></nav>
-${saved === 'note' ? `<p class="banner" role="status">${r.human_note ? 'Note saved.' : 'Note cleared.'}</p>` : saved ? `<p class="banner" role="status" data-status="${saved}">Status changed to ${esc(statusLabel[saved])}.</p>` : ''}
+${saved === 'note' ? `<p class="banner" role="status">${r.human_note ? 'Note saved.' : 'Note cleared.'}</p>` : saved === st ? `<p class="banner" role="status" data-status="${saved}">Status changed to ${esc(statusLabel[saved])}.</p>` : ''}
 <article>
 <header class="detail-head">
 <h1>${text(r.summary)}</h1>
@@ -194,14 +199,15 @@ ${details}
 </section>
 <section class="human-note" aria-labelledby="note-h">
 <h2 id="note-h">Human note</h2>
-${r.human_note ? `<p class="details">${text(r.human_note)}</p><details><summary>Edit note</summary>` : ''}
+<p class="details"${r.human_note ? '' : ' hidden'}>${text(r.human_note ?? '')}</p>
+<details${r.human_note ? '' : ' open'}><summary${r.human_note ? '' : ' hidden'}>Edit note</summary>
 <form method="post" action="/reports/${esc(encodeURIComponent(r.id))}/note${suffix}">
 <input type="hidden" name="csrf" value="${esc(csrf)}">
 <label for="note">Feedback for the AI reviewer</label>
 <div><input id="note" type="text" name="note" autocomplete="off" aria-describedby="note-help" pattern=".{0,${MAX_NOTE}}" value="${text(r.human_note ?? '')}"><button type="submit">Save note</button></div>
 <p id="note-help">One line, up to ${MAX_NOTE} characters. Omit sensitive data.${r.human_note ? ' Save an empty note to clear it.' : ''}</p>
 </form>
-${r.human_note ? '</details>' : ''}
+</details>
 </section>
 ${record}
 <footer class="detail-foot" aria-labelledby="facts-h">
@@ -287,6 +293,14 @@ code{background:var(--surface);padding:.1em .35em;border-radius:4px}
 .back a::before{content:"\\2039";font-size:1.1em;line-height:1}
 .back a:hover{color:var(--ink)}
 .banner{display:flex;margin:0 0 1.5rem;padding:.65rem .95rem;border-radius:6px;background:var(--surface);font-size:.88rem;font-weight:500;color:var(--ink)}
+.feedback{font-size:.88rem;line-height:1.5;font-weight:500;color:var(--muted)}
+.feedback:not(:empty){margin-top:.6rem}
+.status-bar .feedback{flex-basis:100%;margin:0}
+.feedback[data-state=saved]{color:var(--status-resolved)}
+.feedback[data-state=saving]{color:var(--status-reviewing)}
+.feedback[data-state=error],#connection{color:#b42331}
+@media (prefers-color-scheme:dark){.feedback[data-state=error],#connection{color:#ff928e}}
+button:disabled:not(.status-current){opacity:.6;cursor:wait}
 .detail-head h1{font-size:clamp(1.45rem,3.4vw,2rem);line-height:1.24;letter-spacing:-.028em;overflow-wrap:anywhere}
 .detail-head .meta{margin-top:.65rem;font-size:.88rem}
 .status-bar{display:flex;flex-wrap:wrap;align-items:center;gap:.6rem 1.15rem;margin:1.5rem 0 2rem}
@@ -354,7 +368,7 @@ const faviconIco = Buffer.from(
 );
 
 const securityHeaders = {
-  'Content-Security-Policy': "default-src 'none'; style-src 'self'; img-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
+  'Content-Security-Policy': "default-src 'none'; script-src 'self'; connect-src 'self'; style-src 'self'; img-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
   'X-Content-Type-Options': 'nosniff',
   'X-Frame-Options': 'DENY',
   // same-origin (not no-referrer): browsers send `Origin: null` on form POSTs under no-referrer, which the strict Origin check must refuse.
@@ -397,6 +411,7 @@ export async function startDashboard(options: DashboardOptions): Promise<Dashboa
   if (!Number.isInteger(port) || port < 0 || port > 65535) throw new RangeError('Invalid dashboard port');
   const dataLabel = options.dataLabel ?? 'the local Papercuts database';
   const csrf = randomBytes(32).toString('hex'); // per process; only ever embedded in pages served to an allowed Host
+  const instance = randomBytes(12).toString('hex');
   let boundPort = 0;
 
   const fail = (req: IncomingMessage, res: ServerResponse, status: number, title: string, message: string, extra: Record<string, string> = {}) =>
@@ -415,6 +430,10 @@ export async function startDashboard(options: DashboardOptions): Promise<Dashboa
     const path = url.pathname;
     const reportMatch = /^\/reports\/([^/]+)(\/status|\/note)?$/.exec(path);
 
+    if (path === '/assets/dashboard.js') {
+      if (method !== 'GET' && method !== 'HEAD') return fail(req, res, 405, 'Method not allowed', 'This address only supports reading.', { Allow: 'GET, HEAD' });
+      return send(req, res, 200, client, 'text/javascript; charset=utf-8');
+    }
     if (path === '/assets/dashboard.css') {
       if (method !== 'GET' && method !== 'HEAD') return fail(req, res, 405, 'Method not allowed', 'This address only supports reading.', { Allow: 'GET, HEAD' });
       return send(req, res, 200, css, 'text/css; charset=utf-8', { 'Cache-Control': 'no-cache' });
@@ -441,6 +460,15 @@ export async function startDashboard(options: DashboardOptions): Promise<Dashboa
     const page = pageParam ? Number(pageParam) : 1;
     if (page > MAX_PAGE) return fail(req, res, 400, 'Unknown page', 'That page is out of range.');
     const view = { status, kind, page };
+    // Sample before rendering so a concurrent commit can never be missed by the next poll.
+    if (method === 'GET' && (path === '/' || (reportMatch && !reportMatch[2] && isReportId(reportMatch[1])))) {
+      const revision = `${instance}-${store.revision()}`;
+      res.setHeader('Papercuts-Revision', revision);
+      if (req.headers['papercuts-revision'] === revision) {
+        res.writeHead(204, securityHeaders);
+        return void res.end();
+      }
+    }
     if (path === '/') return send(req, res, 200, renderList(store, view, dataLabel));
 
     if (reportMatch) {
@@ -485,6 +513,11 @@ export async function startDashboard(options: DashboardOptions): Promise<Dashboa
         query.set('saved', next);
       }
       if (!changed) return fail(req, res, 404, 'Report not found', 'No report has that ID, so nothing was changed.');
+      // Acknowledge the write independently of any subsequent read.
+      if (req.headers['papercuts-save'] === 'inline') {
+        res.writeHead(204, securityHeaders);
+        return void res.end();
+      }
       res.writeHead(303, { ...securityHeaders, Location: `/reports/${encodeURIComponent(id)}?${query}`, 'Content-Length': 0 });
       return void res.end();
     }

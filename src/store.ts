@@ -88,6 +88,8 @@ export function openStore(dir = process.env.PAPERCUTS_DATA_DIR ?? join(homedir()
   const listByKind = db.prepare(`SELECT ${columns} FROM reports WHERE kind = ? ${order}`);
   const listByBoth = db.prepare(`SELECT ${columns} FROM reports WHERE status = ? AND kind = ? ${order}`);
   const counts = db.prepare('SELECT status, kind, count(*) AS total FROM reports GROUP BY status, kind');
+  // data_version tracks other connections (including MCP); total_changes tracks this one.
+  const revision = db.prepare('SELECT data_version, total_changes() AS local FROM pragma_data_version');
   const update = db.prepare('UPDATE reports SET status = ?, updated_at = ? WHERE id = ?');
   const updateNote = db.prepare('UPDATE reports SET human_note = ?, updated_at = ? WHERE id = ?');
   const resolveWithFix = db.prepare(`UPDATE reports SET status = 'resolved', cause = ?, resolution = ?, prevention = ?,
@@ -96,6 +98,10 @@ export function openStore(dir = process.env.PAPERCUTS_DATA_DIR ?? join(homedir()
   const resolveWithoutFix = db.prepare(`UPDATE reports SET status = 'resolved', completion_comment = ?,
     completion_outcome = 'no_change', updated_at = ? WHERE id = ?`);
   return {
+    revision(): string {
+      const row = revision.get()!;
+      return `${row.data_version}-${row.local}`;
+    },
     create(input: ReportInput): Report {
       const timestamp = new Date().toISOString();
       const report: Report = {

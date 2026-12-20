@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { test } from 'node:test';
+import { test, type TestContext } from 'node:test';
 import { chromium } from 'playwright';
-import { startDashboard } from '../src/dashboard.ts';
+import { startDashboard, PAGE_SIZE } from '../src/dashboard.ts';
 import { openStore } from '../src/store.ts';
 
 test('Chromium opens a report from the list and saves its status through the form', { timeout: 60_000 }, async t => {
@@ -220,7 +221,7 @@ test('375px light and dark views render improved, no-change, and reopened-no-cha
         assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 375);
 
         // Add or edit human_note and cycle manual status while verifying preservation & zero horizontal scroll.
-        if (await page.locator('.human-note summary').count() > 0) {
+        if (await page.locator('.human-note summary').isVisible()) {
           await page.locator('.human-note summary').click();
         }
         const noteText = `Checked in ${colorScheme} mode`;
@@ -296,5 +297,193 @@ test('Chromium loads the dashboard favicons cleanly under CSP without external r
     }
   } finally {
     await browser.close();
+  }
+});
+
+async function liveDashboard(t: TestContext) {
+  const dir = mkdtempSync(join(tmpdir(), 'papercuts-live-'));
+  const store = openStore(dir);
+  const writer = openStore(dir);
+  const dashboard = await startDashboard({ store, port: 0, dataLabel: 'synthetic browser test data' });
+  const browser = await chromium.launch();
+  const errors: string[] = [];
+  const navigations: string[] = [];
+  t.after(async () => {
+    await browser.close();
+    await dashboard.close();
+    writer.close();
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+    assert.deepEqual(errors, []);
+    assert.deepEqual(navigations, [], 'updates and saves must stay in the original document');
+  });
+  async function open(path = '', width = 900) {
+    const page = await browser.newPage({ viewport: { width, height: 900 } });
+    page.setDefaultTimeout(6000);
+    page.on('pageerror', error => errors.push(error.message));
+    await page.goto(dashboard.url + path);
+    page.on('request', req => {
+      if (req.isNavigationRequest()) navigations.push(req.url());
+      if (!req.url().startsWith(dashboard.url)) errors.push(req.url());
+    });
+    return page;
+  }
+  return { dir, store, writer, open };
+}
+
+function callMcp(dir: string, name: string, args: object) {
+  const frames = [
+    { id: 1, method: 'initialize', params: { protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 'browser-test', version: '1' } } },
+    { method: 'notifications/initialized' },
+    { id: 2, method: 'tools/call', params: { name, arguments: args } },
+  ];
+  const output = execFileSync(process.execPath, [join(import.meta.dirname, '../src/mcp.ts')], {
+    env: { ...process.env, PAPERCUTS_DATA_DIR: dir, NODE_NO_WARNINGS: '1' },
+    input: frames.map(frame => JSON.stringify({ jsonrpc: '2.0', ...frame }) + '\n').join(''), encoding: 'utf8',
+  });
+  const result = JSON.parse(output.trim().split('\n').at(-1)!).result;
+  assert.equal(result.isError, false);
+}
+
+test('live lists, filters and a draft follow MCP writes and repeated resolutions', { timeout: 60_000 }, async t => {
+  const { dir, store, writer, open } = await liveDashboard(t);
+  const list = await open();
+  const filtered = await open('?status=new&kind=failure', 375);
+  await list.getByText('No reports yet').waitFor();
+  const summary = 'Search fails on an empty page';
+  callMcp(dir, 'report_papercut', { tool: 'Search', kind: 'failure', summary, details: 'An empty result set returns an error.' });
+  await list.getByText(summary).waitFor();
+  await filtered.getByText(summary).waitFor();
+  const { id } = store.list()[0];
+  const detail = await open('reports/' + id + '?kind=failure&saved=new');
+  assert.equal(await detail.locator('.banner').count(), 0);
+  assert.ok(detail.url().endsWith('?kind=failure'));
+  const note = detail.locator('#note');
+  await note.fill('Please check the next page too.');
+  const update = (status: string, fields = {}) => callMcp(dir, 'update_papercut', { id, status, ...fields });
+  update('reviewing');
+  await detail.locator('.status-current[data-status=reviewing]').waitFor();
+  await list.locator('.state[data-status=reviewing]').waitFor();
+  await filtered.getByText('No matching reports').waitFor();
+  await filtered.getByRole('link', { name: 'Reviewing 1' }).waitFor();
+  assert.equal(await filtered.getByRole('link', { name: 'Failure 0' }).getAttribute('aria-current'), 'page');
+  update('resolved', {
+    completion_comment: 'Empty searches now return an empty list.',
+    cause: 'Missing first row', resolution: 'Handle empty results', prevention: 'Test an empty page',
+  });
+  await detail.getByText('Empty searches now return an empty list.').waitFor();
+  await list.locator('.state[data-status=resolved]').waitFor();
+  update('resolved', { completion_comment: 'Verified again. No further changes needed.' });
+  await detail.getByText('Verified again. No further changes needed.').waitFor();
+  await detail.getByText('AI completion comment (no changes)').waitFor();
+  assert.deepEqual(await detail.locator('.resolution dd').allTextContents(), ['Missing first row', 'Handle empty results', 'Test an empty page']);
+  assert.equal(await detail.locator('.fact time').getAttribute('datetime'), store.get(id)?.updated_at);
+  assert.equal(await detail.evaluate(() => document.activeElement?.id), 'note');
+  writer.setHumanNote(id, '<img src=x onerror=alert(1)>');
+  await detail.getByText('<img src=x onerror=alert(1)>').waitFor();
+  assert.equal(await detail.locator('img').count(), 0);
+  assert.equal(await note.inputValue(), 'Please check the next page too.');
+  assert.equal(await filtered.evaluate(() => document.documentElement.scrollWidth), 375);
+});
+
+test('live pagination follows inserts and removals from a filtered page', async t => {
+  const { writer, open } = await liveDashboard(t);
+  for (let i = 0; i < PAGE_SIZE; i++) writer.create({ tool: 'CLI', kind: 'other', summary: 'Example ' + i });
+  const first = await open('?kind=other&status=new');
+  const second = await open('?kind=other&status=new&page=2');
+  await second.getByText('Nothing on this page').waitFor();
+  const last = writer.create({ tool: 'CLI', kind: 'other', summary: 'Additional example' });
+  await first.getByText('Older').waitFor();
+  await second.getByRole('link', { name: 'New ' + (PAGE_SIZE + 1) }).waitFor();
+  assert.equal(await second.locator('.report').count(), 1);
+  writer.setStatus(last.id, 'resolved');
+  await second.getByText('Nothing on this page').waitFor();
+  await first.getByText('Older').waitFor({ state: 'detached' });
+  assert.equal(await first.locator('.report').count(), PAGE_SIZE);
+});
+
+test('live status and note saves show pending, failure, retry and success in place', { timeout: 60_000 }, async t => {
+  const { store, writer, open } = await liveDashboard(t);
+  const { id } = writer.create({ tool: 'Search', kind: 'failure', summary: 'Search fails on an empty page' });
+  const list = await open();
+  const page = await open('reports/' + id + '?kind=failure');
+  const note = page.locator('#note');
+  const draft = 'Check the next page too.';
+  await note.fill(draft);
+  for (const field of ['status', 'note']) {
+    const status = field === 'status';
+    const section = page.locator(status ? '.status-bar' : '.human-note');
+    const button = section.getByRole('button', { name: status ? 'Start reviewing' : 'Save note' });
+    const gate = Promise.withResolvers<void>();
+    await page.route('**/' + field + '?*', async route => {
+      await gate.promise;
+      await route.fulfill({ status: 500 });
+    }, { times: 1 });
+    await button.click();
+    await section.getByText('Saving ' + field + '…').waitFor();
+    assert.ok(await button.isDisabled());
+    gate.resolve();
+    await section.getByText(/not saved/).waitFor();
+    assert.equal(store.get(id)?.[status ? 'status' : 'human_note'], status ? 'new' : null);
+    assert.equal(await note.inputValue(), draft);
+    assert.ok(await button.isEnabled());
+    await button.click();
+    await section.getByText(status ? 'Status changed to Reviewing.' : 'Note saved.').waitFor();
+    assert.equal(store.get(id)?.[status ? 'status' : 'human_note'], status ? 'reviewing' : draft);
+    await list.locator('.state[data-status=reviewing]').waitFor();
+    assert.equal(await note.inputValue(), draft);
+  }
+  writer.setStatus(id, 'resolved');
+  await page.locator('.status-current[data-status=resolved]').waitFor();
+  assert.equal(await page.locator('.status-bar .feedback').innerText(), '');
+  await page.getByText('Edit note').click();
+  await note.fill('');
+  await page.getByRole('button', { name: 'Save note' }).click();
+  await page.getByText('Note cleared.').waitFor();
+  assert.equal(store.get(id)?.human_note, null);
+});
+
+test('live write acknowledgement survives competing commits and failed reads without losing a newer draft', async t => {
+  const { store, writer, open } = await liveDashboard(t);
+  const { id } = writer.create({ tool: 'Search', kind: 'failure', summary: 'Search fails on an empty page' });
+  const page = await open('reports/' + id, 375);
+  const note = page.locator('#note');
+  const save = page.getByRole('button', { name: 'Save note' });
+  const displayed = page.locator('.human-note .details');
+  let offline = false;
+  await page.route('**/reports/' + id, route => offline ? route.fulfill({ status: 500 }) : route.continue());
+  await page.route('**/note', async route => {
+    const response = await route.fetch();
+    assert.equal(response.status(), 204);
+    assert.equal(store.get(id)?.human_note, 'First note');
+    writer.setHumanNote(id, 'Updated in another tab');
+    await route.fulfill({ response });
+  }, { times: 1 });
+  await note.fill('First note');
+  await save.click();
+  await page.getByText(/Saved, then changed elsewhere/).waitFor();
+  assert.equal(await displayed.innerText(), 'Updated in another tab');
+  assert.equal(await note.inputValue(), 'First note');
+
+  for (const retry of [false, true]) {
+    const value = retry ? 'Another saved note' : 'Saved before disconnection';
+    offline = true;
+    await note.fill(value);
+    await save.click();
+    await page.getByText('Saved. Waiting for the latest value…').waitFor();
+    assert.equal(store.get(id)?.human_note, value);
+    await note.fill('A newer draft');
+    if (retry) {
+      await page.route('**/note', route => route.fulfill({ status: 500 }), { times: 1 });
+      await save.click();
+      await page.getByText(/Note not saved/).waitFor();
+    }
+    offline = false;
+    await displayed.getByText(value).waitFor();
+    assert.equal(await note.inputValue(), 'A newer draft');
+    assert.equal(await page.locator('#connection').textContent(), '');
+    assert.equal(await page.getByText('Note saved.').count(), 0);
+    if (retry) await page.getByText(/Note not saved/).waitFor();
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 375);
   }
 });
