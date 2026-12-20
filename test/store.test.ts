@@ -4,9 +4,24 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test, type TestContext } from 'node:test';
+import type { ImpactMetricInput, ToolCallUnit } from '../src/impact.ts';
+import { summarizeImpact, validateImpact } from '../src/impact.ts';
 import { isReportId, openStore } from '../src/store.ts';
 
-const fix = { completion_comment: '재시도 제한 추가', cause: 'Timeout', resolution: 'Retried', prevention: 'Bound retries' };
+function calls(before: number, after: number, unit: ToolCallUnit = 'calls/task'): ImpactMetricInput {
+  return { category: 'efficiency', metric: 'tool_calls', before, after, unit };
+}
+
+function measured(...metrics: ImpactMetricInput[]) {
+  return { status: 'measured' as const, condition: 'Same inputs and settings', evidence: 'Regression suite', metrics };
+}
+
+const fix = {
+  completion_comment: '재시도 제한 추가', cause: 'Timeout', resolution: 'Retried', prevention: 'Bound retries',
+  impact: measured(calls(8, 2)),
+};
+const notMeasured = { status: 'not_measured', reason: 'Baseline unavailable' } as const;
+const fixture = { tool: 'fixture', kind: 'failure', summary: 'Timeout' } as const;
 
 function temporaryDir(t: TestContext) {
   const dir = mkdtempSync(join(tmpdir(), 'papercuts-store-'));
@@ -25,6 +40,7 @@ void test('separate connections share reports and persisted review status', t =>
       equal(report.status, 'new');
       equal(report.completion_comment, null);
       equal(report.completion_outcome, null);
+      equal(report.impact, null);
       equal(reader.list()[0].id, report.id);
       equal(Object.hasOwn(reader.list()[0], 'details'), false);
       equal(reader.get(report.id)?.details, 'Synthetic detail');
@@ -45,7 +61,7 @@ void test('separate connections share reports and persisted review status', t =>
 });
 
 // Build the old schema independently of openStore so this exercises a real upgrade.
-function legacyDatabase(dir: string, version: number) {
+function legacyDatabase(dir: string, version: number, extra?: 'comment' | '0.7') {
   const db = new DatabaseSync(join(dir, 'reports.sqlite'));
   db.exec(`CREATE TABLE reports (
     id TEXT PRIMARY KEY, tool TEXT NOT NULL, kind TEXT NOT NULL, summary TEXT NOT NULL, details TEXT,
@@ -60,21 +76,35 @@ function legacyDatabase(dir: string, version: number) {
       ALTER TABLE reports ADD COLUMN resolution TEXT;
       ALTER TABLE reports ADD COLUMN prevention TEXT;`);
   }
+  if (extra) db.exec('ALTER TABLE reports ADD COLUMN completion_comment TEXT');
+  if (extra === '0.7') {
+    db.exec(`ALTER TABLE reports ADD COLUMN completion_outcome TEXT CHECK (completion_outcome IN ('improved','no_change'));
+      CREATE TRIGGER reports_clear_stale_completion AFTER UPDATE OF cause, resolution, prevention ON reports
+      WHEN NEW.completion_comment IS NOT NULL OR NEW.completion_outcome IS NOT NULL
+      BEGIN
+        UPDATE reports SET completion_comment = NULL, completion_outcome = NULL WHERE id = NEW.id;
+      END;`);
+  }
   return db;
 }
 
 const legacyInsert = 'INSERT INTO reports (id, tool, kind, summary, details, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)';
 
-for (const version of [1, 2, 3]) {
-  void test(`v${version} migration preserves every report field and allows resolution after reopening`, t => {
+for (const [version, extra] of [[1], [2], [3], [3, 'comment'], [3, '0.7']] as const) {
+  void test(`v${version}${extra ? ' with ' + extra : ''} migration preserves every field without inferring impact`, t => {
     const dir = temporaryDir(t);
-    const db = legacyDatabase(dir, version);
+    const db = legacyDatabase(dir, version, extra);
     t.after(() => db.close());
     const insert = db.prepare(legacyInsert);
     insert.run('one', 'fixture', 'other', 'Original', '세부 사항', 'reviewing', '2026-01-01', '2026-02-02');
     insert.run('two', 'fixture', 'missing', 'Second', null, 'resolved', '2026-01-03', '2026-02-03');
     if (version === 3) {
       db.exec("UPDATE reports SET human_note = '의견', cause = 'slow', resolution = 'cached', prevention = 'benchmark' WHERE id = 'two'");
+    }
+    if (extra) db.exec("UPDATE reports SET completion_comment = 'Calls dropped from 8 to 2' WHERE id = 'two'");
+    if (extra === '0.7') {
+      db.exec("UPDATE reports SET completion_outcome = 'improved' WHERE id = 'two'");
+      db.exec("UPDATE reports SET completion_comment = 'No further changes', completion_outcome = 'no_change' WHERE id = 'one'");
     }
     const original = db.prepare('SELECT * FROM reports').all();
 
@@ -83,10 +113,13 @@ for (const version of [1, 2, 3]) {
       equal(db.prepare('PRAGMA user_version').get()?.user_version, 3);
       for (const row of original) {
         deepEqual({ ...upgraded.get(String(row.id)) }, {
-          human_note: null, cause: null, resolution: null, prevention: null, ...row,
-          completion_comment: null, completion_outcome: null,
+          human_note: null, cause: null, resolution: null, prevention: null,
+          completion_comment: null, completion_outcome: null, impact: null, ...row,
         });
       }
+      equal(upgraded.impactSummary().unrecorded, 1);
+      deepEqual(upgraded.impactSummary().toolCallsByUnit, []);
+      throws(() => db.exec("UPDATE reports SET completion_outcome = 'unknown'"), /CHECK constraint failed/);
       equal(upgraded.list(1, 0, 'reviewing')[0].id, 'one');
       equal(upgraded.setHumanNote('one', '한 줄 의견'), true);
       equal(upgraded.resolve('one', fix), true);
@@ -98,26 +131,13 @@ for (const version of [1, 2, 3]) {
       equal(reopened.get('one')?.prevention, 'Bound retries');
       equal(reopened.get('one')?.completion_comment, fix.completion_comment);
       equal(reopened.get('one')?.completion_outcome, 'improved');
+      deepEqual(reopened.get('one')?.impact, fix.impact);
       equal(reopened.get('two')?.prevention, version === 3 ? 'benchmark' : null);
+      equal(reopened.get('two')?.impact, null);
       equal(db.prepare('PRAGMA user_version').get()?.user_version, 3);
     } finally { reopened.close(); }
   });
 }
-
-void test('v3 with a comment column gains an outcome without inferring one from existing text', t => {
-  const dir = temporaryDir(t);
-  const db = legacyDatabase(dir, 3);
-  t.after(() => db.close());
-  db.exec('ALTER TABLE reports ADD COLUMN completion_comment TEXT');
-  db.prepare(legacyInsert).run('one', 'fixture', 'other', 'Original', null, 'resolved', 'created', 'updated');
-  db.exec("UPDATE reports SET completion_comment = 'Existing comment'");
-  const store = openStore(dir);
-  t.after(() => store.close());
-  equal(store.get('one')?.completion_comment, 'Existing comment');
-  equal(store.get('one')?.completion_outcome, null);
-  equal(db.prepare('PRAGMA user_version').get()?.user_version, 3);
-  throws(() => db.exec("UPDATE reports SET completion_outcome = 'unknown'"), /CHECK constraint failed/);
-});
 
 void test('repeated completions preserve human feedback and the last verified fix across status changes', t => {
   const store = openStore(temporaryDir(t));
@@ -147,9 +167,10 @@ void test('failed completion rolls back both updates and releases the transactio
   const db = new DatabaseSync(join(dir, 'reports.sqlite'));
   t.after(() => db.close());
   const { id } = store.create({ tool: 'fixture', kind: 'other', summary: 'Original' });
-  store.resolve(id, { completion_comment: 'Original comment' });
+  store.resolve(id, { ...fix, completion_comment: 'Original comment', cause: 'Original cause', impact: measured(calls(5, 3)) });
   store.setStatus(id, 'reviewing');
   const before = store.get(id);
+  deepEqual(before?.impact, measured(calls(5, 3)));
   db.exec(`CREATE TRIGGER reject_improvement BEFORE UPDATE OF completion_outcome ON reports
     WHEN NEW.completion_outcome = 'improved'
     BEGIN SELECT RAISE(ABORT, 'test failure'); END;`);
@@ -159,6 +180,7 @@ void test('failed completion rolls back both updates and releases the transactio
   equal(store.resolve('missing', fix), false);
   equal(store.resolve('missing', { completion_comment: 'None' }), false);
   equal(store.resolve(id, fix), true);
+  deepEqual(store.get(id)?.impact, fix.impact);
 });
 
 void test('running 0.4.0/0.5.0 statements work after upgrade and clear stale completion data only on resolution', t => {
@@ -180,19 +202,231 @@ void test('running 0.4.0/0.5.0 statements work after upgrade and clear stale com
   for (const sameFix of [false, true]) {
     store.resolve('one', fix);
     if (sameFix) store.resolve('one', { completion_comment: 'No further changes' });
-    const before = store.get('one');
+    const { impact, ...before } = store.get('one')!;
+    deepEqual(impact, fix.impact);
     setNote.run('Old client feedback', 'noted', 'one');
     setStatus.run('reviewing', 'reopened', 'one');
-    deepEqual({ ...get.get('one') }, { ...before, human_note: 'Old client feedback', status: 'reviewing', updated_at: 'reopened' });
+    deepEqual({ ...get.get('one') }, {
+      ...before, impact_json: JSON.stringify(impact), human_note: 'Old client feedback', status: 'reviewing', updated_at: 'reopened',
+    });
     const fields = sameFix ? fix : { cause: 'other', resolution: 'changed', prevention: 'new test' };
     equal(resolve.run(fields.cause, fields.resolution, fields.prevention, 'closed', 'one').changes, 1);
     deepEqual({ ...store.get('one') }, {
       ...before, ...fields, human_note: 'Old client feedback', status: 'resolved', updated_at: 'closed',
-      completion_comment: null, completion_outcome: null,
+      completion_comment: null, completion_outcome: null, impact: null,
     });
+    equal(get.get('one')?.impact_json, null);
   }
 });
 
 void test('relative data directories are rejected', () => {
   throws(() => openStore('relative'), /absolute path/);
+});
+
+void test('running 0.6/0.7 statements retain impact on no_change and clear it on every replacement fix', t => {
+  const dir = temporaryDir(t);
+  const legacy = legacyDatabase(dir, 3, '0.7');
+  t.after(() => legacy.close());
+  const noChange = legacy.prepare(`UPDATE reports SET status = 'resolved', completion_comment = ?,
+    completion_outcome = 'no_change', updated_at = ? WHERE id = ?`);
+  const resolve = legacy.prepare(`UPDATE reports SET status = 'resolved', cause = ?, resolution = ?, prevention = ?,
+    updated_at = ? WHERE id = ?`);
+  const setImprovement = legacy.prepare("UPDATE reports SET completion_comment = ?, completion_outcome = 'improved' WHERE id = ?");
+  const store = openStore(dir);
+  t.after(() => store.close());
+  const { id } = store.create(fixture);
+  for (const cause of ['Different cause', fix.cause]) {
+    store.resolve(id, fix);
+    store.setStatus(id, 'reviewing');
+    noChange.run('Rechecked', 'closed', id);
+    deepEqual(store.get(id)?.impact, fix.impact);
+    equal(store.get(id)?.completion_outcome, 'no_change');
+    legacy.exec('BEGIN IMMEDIATE');
+    resolve.run(cause, fix.resolution, fix.prevention, 'updated', id);
+    setImprovement.run('Fixed again', id);
+    legacy.exec('COMMIT');
+    equal(legacy.prepare('SELECT impact_json FROM reports WHERE id = ?').get(id)?.impact_json, null);
+    const saved = store.get(id)!;
+    equal(saved.cause, cause);
+    equal(saved.completion_comment, 'Fixed again');
+    equal(saved.completion_outcome, 'improved');
+    equal(saved.impact, null);
+    equal(store.impactSummary().unrecorded, 1);
+  }
+});
+
+void test('malformed impact_json reads as null and does not affect valid measurements', t => {
+  const dir = temporaryDir(t);
+  const store = openStore(dir);
+  t.after(() => store.close());
+  const db = new DatabaseSync(join(dir, 'reports.sqlite'));
+  t.after(() => db.close());
+  store.resolve(store.create(fixture).id, fix);
+  const valid = store.impactSummary();
+  const { id } = store.create(fixture);
+  store.resolve(id, fix);
+  const corrupt = db.prepare('UPDATE reports SET impact_json = ? WHERE id = ?');
+  for (const value of [
+    '{', 'null', '[]', '{}', '{"status":"not_measured"}', JSON.stringify(measured()),
+    JSON.stringify(measured({ ...calls(2, 1), category: 'cost' })),
+    JSON.stringify(measured({ ...calls(2, 1), unit: 'ms' })),
+    JSON.stringify(measured(calls(-1, 2))),
+  ]) {
+    corrupt.run(value, id);
+    equal(store.get(id)?.impact, null);
+    deepEqual(store.impactSummary(), { ...valid, resolvedTotal: 2, unrecorded: 1 });
+  }
+});
+
+void test('store rejects invalid numeric measurements before touching a previous fix', t => {
+  const store = openStore(temporaryDir(t));
+  t.after(() => store.close());
+  const { id } = store.create(fixture);
+  store.resolve(id, fix);
+  const before = store.get(id);
+  const revision = store.revision();
+  for (const value of [NaN, Infinity, -Infinity, -0.01, 1_000_000_001]) {
+    for (const metric of [calls(value, 2), calls(1, value)]) {
+      throws(() => store.resolve(id, { ...fix, impact: measured(metric) }), /^TypeError: Invalid impact record$/);
+    }
+  }
+  equal(store.revision(), revision);
+  deepEqual(store.get(id), before);
+});
+
+void test('legacy, unmeasured, scoped accuracy and no-change reports contribute no tool-call measurements', t => {
+  const store = openStore(temporaryDir(t));
+  t.after(() => store.close());
+  const rate = { metric: 'misclassification_rate', category: 'accuracy', unit: 'ratio', after: 0 } as const;
+  const accuracy = measured(
+    { ...rate, scope: 'Busy tab switch classified as loading', before: 6, denominator: 6 },
+    { ...rate, scope: 'Normal HTTP tab creation classified as restricted', before: 0, denominator: 16 },
+  );
+  const { id } = store.create(fixture);
+  store.resolve(id, { ...fix, impact: accuracy });
+  deepEqual(store.get(id)?.impact, accuracy);
+  store.resolve(store.create(fixture).id, { ...fix, impact: undefined });
+  store.resolve(store.create(fixture).id, { ...fix, impact: notMeasured });
+  store.resolve(store.create(fixture).id, { completion_comment: 'Already working' });
+  deepEqual(store.impactSummary(), {
+    resolvedTotal: 4, measuredToolCalls: 0, measuredOtherOnly: 1, notMeasured: 1,
+    noChangeOnly: 1, unrecorded: 1, toolCallsByUnit: [],
+  });
+});
+
+for (const [before, after, direction, percentChange] of [
+  [8, 2, 'reduced', -75],
+  [4, 4, 'unchanged', 0],
+  [2, 5, 'increased', 150],
+  [0, 5, 'increased', null],
+  [0, 0, 'unchanged', null],
+  [10_000, 9_999, 'reduced', -0.01],
+  [1_000_000_000, 999_999_999, 'reduced', -1e-7],
+  [12, 5, 'reduced', -58.3333333333],
+] as const) {
+  void test(`tool calls ${before} to ${after} are ${direction} with percent change ${percentChange}`, t => {
+    const store = openStore(temporaryDir(t));
+    t.after(() => store.close());
+    store.resolve(store.create(fixture).id, { ...fix, impact: measured(calls(before, after)) });
+    deepEqual(store.impactSummary(), {
+      resolvedTotal: 1, measuredToolCalls: 1, measuredOtherOnly: 0, notMeasured: 0, noChangeOnly: 0, unrecorded: 0,
+      toolCallsByUnit: [{
+        unit: 'calls/task', reportCount: 1, measurementCount: 1,
+        beforeTotal: before, afterTotal: after, netDelta: after - before, savedTotal: before - after,
+        direction, percentChange, reducedMeasurements: Number(after < before),
+        unchangedMeasurements: Number(after === before), increasedMeasurements: Number(after > before),
+      }],
+    });
+  });
+}
+
+void test('summaries separate units, count distinct reports and retain opposing changes when totals cancel', t => {
+  const store = openStore(temporaryDir(t));
+  t.after(() => store.close());
+  store.resolve(store.create(fixture).id, { ...fix, impact: measured(calls(6, 2)) });
+  const { id } = store.create({ ...fixture, kind: 'other' });
+  store.resolve(id, { ...fix, impact: measured(
+    { ...calls(1, 5), scope: 'Task' },
+    { ...calls(30, 20, 'calls/run'), scope: 'Cold run' },
+    { ...calls(10, 10, 'calls/run'), scope: 'Warm run' },
+    { metric: 'retries', before: 1, after: 0, unit: 'retries/run' },
+  ) });
+  const summary = store.impactSummary();
+  equal(summary.resolvedTotal, 2);
+  equal(summary.measuredToolCalls, 2);
+  deepEqual(summary.toolCallsByUnit, [
+    {
+      unit: 'calls/task', reportCount: 2, measurementCount: 2, beforeTotal: 7, afterTotal: 7,
+      netDelta: 0, savedTotal: 0, direction: 'unchanged', percentChange: 0,
+      reducedMeasurements: 1, unchangedMeasurements: 0, increasedMeasurements: 1,
+    },
+    {
+      unit: 'calls/run', reportCount: 1, measurementCount: 2, beforeTotal: 40, afterTotal: 30,
+      netDelta: -10, savedTotal: 10, direction: 'reduced', percentChange: -25,
+      reducedMeasurements: 1, unchangedMeasurements: 1, increasedMeasurements: 0,
+    },
+  ]);
+  equal(store.impactSummary('failure').toolCallsByUnit.length, 1);
+  equal(store.impactSummary('failure').toolCallsByUnit[0].savedTotal, 4);
+  equal(store.impactSummary('other').toolCallsByUnit[0].savedTotal, -4);
+  equal(store.impactSummary('missing').resolvedTotal, 0);
+});
+
+void test('reopening excludes prior impact until reclosed, then a new fix replaces it', t => {
+  const store = openStore(temporaryDir(t));
+  t.after(() => store.close());
+  const { id } = store.create(fixture);
+  const empty = store.impactSummary();
+  store.resolve(id, fix);
+  const previous = store.impactSummary();
+  equal(previous.measuredToolCalls, 1);
+  for (const status of ['new', 'reviewing'] as const) {
+    store.setStatus(id, status);
+    store.setHumanNote(id, 'Check again');
+    deepEqual(store.get(id)?.impact, fix.impact);
+    deepEqual(store.impactSummary(), empty);
+    store.resolve(id, { completion_comment: 'No further changes' });
+    equal(store.get(id)?.completion_outcome, 'no_change');
+    deepEqual(store.get(id)?.impact, fix.impact);
+    deepEqual(store.impactSummary(), previous);
+  }
+  store.resolve(id, { ...fix, resolution: 'Different fix', impact: notMeasured });
+  deepEqual(store.get(id)?.impact, notMeasured);
+  deepEqual(store.impactSummary(), { ...empty, resolvedTotal: 1, notMeasured: 1 });
+});
+
+void test('fractional precision keeps valid 4-decimal deltas exact, rejects >4 decimals, and guards extreme ratio overflow', () => {
+  const valid = validateImpact({
+    status: 'measured',
+    condition: 'Same fixture',
+    evidence: 'Replay log',
+    metrics: [{ metric: 'tool_calls', before: 1, after: 0.999, unit: 'calls/task' }],
+  });
+  ok(valid && valid.status === 'measured');
+  const summary = summarizeImpact([{ status: 'resolved', completion_outcome: 'improved', impact: valid }]);
+  equal(summary.toolCallsByUnit[0].direction, 'reduced');
+  equal(summary.toolCallsByUnit[0].savedTotal, 0.001);
+  equal(summary.toolCallsByUnit[0].percentChange, -0.1);
+
+  for (const bad of [0.99999, 0.9999999, 1e-7, 1e-310]) {
+    equal(validateImpact({
+      status: 'measured',
+      condition: 'Same fixture',
+      evidence: 'Replay log',
+      metrics: [{ metric: 'tool_calls', before: 1, after: bad, unit: 'calls/task' }],
+    }), undefined);
+  }
+
+  // Defensive guard even if summarizeImpact is called directly with subnormal values.
+  const overflow = summarizeImpact([{
+    status: 'resolved',
+    completion_outcome: 'improved',
+    impact: {
+      status: 'measured',
+      condition: 'Direct call',
+      evidence: 'Unit test',
+      metrics: [{ category: 'efficiency', metric: 'tool_calls', before: 1e-310, after: 1, unit: 'calls/task' }],
+    },
+  }]);
+  equal(overflow.toolCallsByUnit[0].percentChange, null);
 });

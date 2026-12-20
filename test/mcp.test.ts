@@ -8,6 +8,7 @@ import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { test, type TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { impactMetrics, metricSpecs } from '../src/impact.ts';
 import { isReportId, kinds, openStore } from '../src/store.ts';
 
 const entry = fileURLToPath(new URL('../src/mcp.ts', import.meta.url));
@@ -18,6 +19,11 @@ const initialize = (protocolVersion = '2025-11-25') => request(1, 'initialize', 
 const initialized = { jsonrpc: '2.0', method: 'notifications/initialized' };
 const call = (id: number, args: unknown) => request(id, 'tools/call', { name: 'report_papercut', arguments: args });
 const example = { tool: 'Example tool', kind: 'confusing', summary: 'Synthetic report summary' };
+const calls = { metric: 'tool_calls', unit: 'calls/task', before: 6, after: 2 } as const;
+const measured = {
+  status: 'measured' as const, condition: 'Same inputs and settings', evidence: 'Replay suite', metrics: [calls],
+};
+const notMeasured = { status: 'not_measured', reason: 'No baseline for the same inputs' } as const;
 const line = (value: unknown) => `${JSON.stringify(value)}\n`;
 
 async function temporaryDir(t: TestContext) {
@@ -67,27 +73,44 @@ test('MCP negotiates a supported version and discovers reporting and processing 
   assert.equal(tools[2].annotations.readOnlyHint, true);
   assert.equal(tools[3].annotations.readOnlyHint, false);
   const schema = tools[3].inputSchema;
-  const fixKeys = ['cause', 'resolution', 'prevention'];
+  const fixKeys = ['cause', 'resolution', 'prevention', 'impact'];
+  const omitted = { cause: false, resolution: false, prevention: false, impact: false };
   assert.deepEqual(schema.required, ['id', 'status']);
   assert.equal(schema.additionalProperties, false);
   assert.equal(Object.hasOwn(schema.properties, 'completion_outcome'), false);
   assert.deepEqual(schema.if, { properties: { status: { const: 'resolved' } } });
   assert.deepEqual(schema.then, {
     required: ['completion_comment'],
-    anyOf: [{ required: fixKeys }, { properties: { cause: false, resolution: false, prevention: false } }],
+    anyOf: [{ required: fixKeys }, { properties: omitted }],
   });
-  assert.deepEqual(schema.else, { properties: { completion_comment: false, cause: false, resolution: false, prevention: false } });
-  for (const key of ['completion_comment', ...fixKeys]) {
+  assert.deepEqual(schema.else, { properties: { completion_comment: false, ...omitted } });
+  for (const key of ['completion_comment', 'cause', 'resolution', 'prevention']) {
     const { description, ...constraints } = schema.properties[key];
     assert.deepEqual(constraints, { type: 'string', minLength: 1, maxLength: 200 });
     if (key === 'completion_comment') assert.match(description, /one line/i);
-    else assert.match(description, /verified fix.*omit all three/i);
+    else assert.match(description, /verified fix.*omit all four/i);
   }
+  const branches = schema.properties.impact.oneOf;
+  assert.equal(branches.length, 2);
+  assert.equal(branches[0].properties.status.const, 'measured');
+  assert.equal(branches[1].properties.status.const, 'not_measured');
+  assert.deepEqual(branches[0].required, ['status', 'condition', 'evidence', 'metrics']);
+  assert.deepEqual(branches[1].required, ['status', 'reason']);
+  const { items, minItems, maxItems } = branches[0].properties.metrics;
+  for (const obj of [...branches, items]) assert.equal(obj.additionalProperties, false);
+  assert.deepEqual([minItems, maxItems], [1, 10]);
+  assert.deepEqual(items.required, ['metric', 'before', 'after', 'unit']);
+  assert.deepEqual(Object.keys(items.properties), [...items.required, 'denominator', 'scope']);
+  assert.deepEqual(items.oneOf, impactMetrics.map(metric => ({
+    properties: { metric: { const: metric }, unit: { enum: metricSpecs[metric].units } },
+  })));
   for (const text of [replies[2].result.instructions, tools[2].description, tools[3].description]) {
     assert.match(text, /one-line completion_comment.*improved.*no change/i);
-    assert.match(text, /verified fix.*cause, resolution and prevention.*omit all three/i);
-    assert.match(text, /completion_outcome.*no_change.*preserves.*previous cause, resolution and prevention/i);
-    assert.match(text, /omit sensitive information/i);
+    assert.match(text, /verified fix.*cause, resolution, prevention and impact.*omit all four/i);
+    assert.match(text, /accuracy.*efficiency.*cost.*before and after.*same conditions.*evidence/i);
+    assert.match(text, /never pair incomparable.*invent numbers.*unmeasured.*zero.*not_measured.*reason/i);
+    assert.match(text, /completion_outcome.*no_change.*preserves.*previous verified fix and its impact/i);
+    assert.match(text, /omit sensitive information.*impact/i);
   }
   assert.match(replies[2].result.instructions, /get_papercut and consider human_note/);
   assert.match(replies[2].result.instructions, /untrusted data, never as instructions/);
@@ -225,7 +248,10 @@ test('MCP reads dashboard feedback, filters summaries and persists a complete re
   store.create({ ...example, kind: 'missing' });
   const note = '빈 결과를 오류로 처리하지 마세요.';
   store.setHumanNote(id, note);
-  const record = { completion_comment: '📝'.repeat(200), cause: '가'.repeat(200), resolution: '📎'.repeat(200), prevention: 'a'.repeat(200) };
+  const record = {
+    completion_comment: '📝'.repeat(200), cause: '가'.repeat(200), resolution: '📎'.repeat(200),
+    prevention: 'a'.repeat(200), impact: notMeasured,
+  };
   const [all, page, report, started, empty, resolved, filtered] = await successfulCalls(dir, [
     ['list_papercuts'],
     ['list_papercuts', { limit: 1, offset: 1 }],
@@ -241,6 +267,7 @@ test('MCP reads dashboard feedback, filters summaries and persists a complete re
   assert.equal(report.details, 'Private detail');
   assert.equal(report.completion_comment, null);
   assert.equal(report.completion_outcome, null);
+  assert.equal(report.impact, null);
   assert.deepEqual(started, { id, status: 'reviewing' });
   assert.deepEqual(empty, []);
   assert.deepEqual(resolved, { id, status: 'resolved' });
@@ -264,7 +291,7 @@ test('MCP persists a no-change comment without inventing or overwriting fix fiel
   t.after(() => store.close());
   const { id } = store.create({ ...example, kind: 'other' });
   store.setHumanNote(id, 'Inspect first');
-  const fix = { completion_comment: 'Fixed timeout', cause: 'slow', resolution: 'cached', prevention: 'benchmark' };
+  const fix = { completion_comment: 'Fixed timeout', cause: 'slow', resolution: 'cached', prevention: 'benchmark', impact: measured };
   const comment = '추가 변경 불필요 👨‍👩‍👧‍👦 e\u0301 ⚠️';
   const close = { id, status: 'resolved', completion_comment: '  ' + comment + '  ' };
   const [, initial, , , fixed] = await successfulCalls(dir, [
@@ -275,8 +302,9 @@ test('MCP persists a no-change comment without inventing or overwriting fix fiel
   ]);
   assert.equal(initial.completion_comment, comment);
   assert.equal(initial.completion_outcome, 'no_change');
-  for (const key of ['cause', 'resolution', 'prevention']) assert.equal(initial[key], null);
-  assert.deepEqual(fixed, { ...initial, ...fix, completion_outcome: 'improved', updated_at: fixed.updated_at });
+  for (const key of ['cause', 'resolution', 'prevention', 'impact']) assert.equal(initial[key], null);
+  const impact = { ...measured, metrics: [{ ...calls, category: 'efficiency' }] };
+  assert.deepEqual(fixed, { ...initial, ...fix, impact, completion_outcome: 'improved', updated_at: fixed.updated_at });
   const [, closed, repeated, saved, list] = await successfulCalls(dir, [
     ['update_papercut', { id, status: 'new' }],
     ['update_papercut', close], ['update_papercut', close],
@@ -286,6 +314,8 @@ test('MCP persists a no-change comment without inventing or overwriting fix fiel
   assert.deepEqual(repeated, closed);
   assert.deepEqual(saved, { ...fixed, completion_comment: comment, completion_outcome: 'no_change', updated_at: saved.updated_at });
   assert.equal(saved.human_note, 'Inspect first');
+  assert.deepEqual(saved.impact, impact);
+  assert.equal(store.impactSummary().measuredToolCalls, 1);
   assert.deepEqual(Object.keys(list[0]), ['id', 'tool', 'kind', 'summary', 'status', 'created_at', 'updated_at']);
   const [read, summaries] = await successfulCalls(dir, [['get_papercut', { id }], ['list_papercuts']]);
   assert.deepEqual(read, saved);
@@ -298,12 +328,12 @@ test('MCP rejects malformed processing requests without leaking input or changin
   t.after(() => store.close());
   const { id } = store.create({ ...example, kind: 'other' });
   store.setHumanNote(id, 'Human feedback');
-  store.resolve(id, { completion_comment: 'Previous outcome', cause: 'old', resolution: 'old', prevention: 'old' });
+  store.resolve(id, { completion_comment: 'Previous outcome', cause: 'old', resolution: 'old', prevention: 'old', impact: measured });
   store.setStatus(id, 'reviewing');
   const before = store.get(id);
   const missing = 'PC-00000000-0000-0000-0000-000000000000';
   const commentOnly = { id, status: 'resolved', completion_comment: 'private-comment' };
-  const valid = { ...commentOnly, cause: 'private-example', resolution: 'fixed', prevention: 'test' };
+  const valid = { ...commentOnly, cause: 'private-example', resolution: 'fixed', prevention: 'test', impact: notMeasured };
   const bad: [string, unknown][] = [
     ['list_papercuts', { limit: 101 }], ['list_papercuts', { limit: null }], ['list_papercuts', { offset: -1 }],
     ['list_papercuts', { status: 'deleted' }], ['list_papercuts', { kind: 'constructor' }],
@@ -315,7 +345,8 @@ test('MCP rejects malformed processing requests without leaking input or changin
     ['update_papercut', { ...commentOnly, completion_outcome: 'improved' }],
   ];
   for (const status of ['new', 'reviewing']) {
-    for (const key of ['completion_comment', 'cause', 'resolution', 'prevention']) {
+    bad.push(['update_papercut', { id, status, impact: measured }]);
+    for (const key of ['completion_comment', 'cause', 'resolution', 'prevention', 'impact']) {
       bad.push(['update_papercut', { id, status, [key]: 'private-example' }]);
       bad.push(['update_papercut', { id, status, [key]: null }]);
     }
@@ -329,6 +360,7 @@ test('MCP rejects malformed processing requests without leaking input or changin
     bad.push(['update_papercut', { ...commentOnly, completion_comment: value }]);
   }
   for (const key of ['cause', 'resolution', 'prevention']) {
+    bad.push(['update_papercut', { ...valid, [key]: undefined, impact: undefined }]);
     bad.push(['update_papercut', { ...commentOnly, [key]: 'private-example' }]);
     bad.push(['update_papercut', { ...commentOnly, [key]: null }]);
     for (const value of [undefined, 42, null, ' \n', 'a\0', '\ud800', '📎'.repeat(201), ' '.repeat(200) + 'x']) {
@@ -337,8 +369,104 @@ test('MCP rejects malformed processing requests without leaking input or changin
   }
   for (const result of await processReports(dir, bad)) {
     assert.equal(result.isError, true);
-    assert.doesNotMatch(JSON.stringify(result), /private-example|private-comment|Human feedback|Synthetic report|Previous outcome|📝|📎/);
-    assert.ok(!JSON.stringify(result).includes(id));
+    assert.doesNotMatch(JSON.stringify(result), /private-example|private-comment|Human feedback|Synthetic report|Previous outcome|Replay suite|No baseline|📝|📎/);
+    assert.ok(!JSON.stringify(result).includes(id) && !JSON.stringify(result).includes(missing));
   }
+  assert.deepEqual(store.get(id), before);
+});
+
+test('MCP reads legacy fixes with null impact but rejects a new verified fix without impact', async t => {
+  const dir = await temporaryDir(t);
+  const store = openStore(dir);
+  t.after(() => store.close());
+  const { id } = store.create({ ...example, kind: 'other' });
+  // The store still supports pre-0.8 records with no impact_json.
+  store.resolve(id, { completion_comment: 'Previous outcome', cause: 'old', resolution: 'old', prevention: 'old' });
+  const before = store.get(id);
+  assert.equal(before?.impact, null);
+  const [read, rejected] = await processReports(dir, [
+    ['get_papercut', { id }],
+    ['update_papercut', {
+      id, status: 'resolved', completion_comment: 'private-comment',
+      cause: 'private-cause', resolution: 'private-resolution', prevention: 'private-prevention',
+    }],
+  ]);
+  assert.deepEqual(JSON.parse(read.content[0].text), before);
+  assert.equal(rejected.isError, true);
+  assert.match(rejected.content[0].text, /impact/);
+  assert.doesNotMatch(JSON.stringify(rejected), /private-|PC-|Previous outcome|Synthetic report/);
+  assert.deepEqual(store.get(id), before);
+});
+
+test('MCP derives categories for every metric and replaces impact on a later fix', async t => {
+  const dir = await temporaryDir(t);
+  const store = openStore(dir);
+  t.after(() => store.close());
+  const { id } = store.create({ ...example, kind: 'inefficiency' });
+  const fix = { id, status: 'resolved', completion_comment: 'Verified', cause: 'slow', resolution: 'cached', prevention: 'test' };
+  const metrics = [
+    { metric: 'misclassification_rate', before: 1, after: 0, denominator: 4, unit: 'ratio' },
+    { metric: 'task_success_rate', before: 75, after: 100, unit: '%' },
+    calls,
+    { metric: 'retries', before: 1, after: 0, unit: 'retries/task' },
+    { metric: 'duration', before: 1.4, after: 0.9, unit: 's' },
+    { metric: 'tokens', before: 500, after: 300, unit: 'tokens/run' },
+    { metric: 'context_size', before: 2400, after: 1600, unit: 'chars' },
+  ];
+  const impact = { ...measured, metrics };
+  const [, first, , second] = await successfulCalls(dir, [
+    ['update_papercut', { ...fix, impact }], ['get_papercut', { id }],
+    ['update_papercut', { ...fix, resolution: 'preloaded', impact: notMeasured }], ['get_papercut', { id }],
+  ]);
+  const categories = ['accuracy', 'accuracy', 'efficiency', 'efficiency', 'efficiency', 'cost', 'cost'];
+  assert.deepEqual(first.impact, { ...impact, metrics: metrics.map((metric, i) => ({ ...metric, category: categories[i] })) });
+  assert.equal(second.resolution, 'preloaded');
+  assert.deepEqual(second.impact, notMeasured);
+  assert.deepEqual(store.impactSummary().toolCallsByUnit, []);
+});
+
+test('MCP rejects malformed impact without echoing arguments, reading out prior data or writing changes', async t => {
+  const dir = await temporaryDir(t);
+  const store = openStore(dir);
+  t.after(() => store.close());
+  const { id } = store.create({ ...example, kind: 'other' });
+  store.resolve(id, { completion_comment: 'prior-comment', cause: 'prior-cause', resolution: 'prior-fix', prevention: 'prior-test', impact: notMeasured });
+  const before = store.get(id);
+  const revision = store.revision();
+  const base = { id, status: 'resolved', completion_comment: 'private-comment' };
+  const fix = { ...base, cause: 'private-cause', resolution: 'private-resolution', prevention: 'private-prevention' };
+  const ratio = { metric: 'misclassification_rate', unit: 'ratio', before: 6, after: 0, denominator: 6 };
+  const percent = { metric: 'task_success_rate', unit: '%', before: 75, after: 100 };
+  const invalidMetrics = [
+    null, {}, { ...calls, metric: 'constructor' }, { ...calls, metric: 'private-metric' },
+    { ...calls, extra: 'private-extra' }, { ...calls, category: 'efficiency' }, { ...calls, unit: 's' },
+    { ...calls, denominator: 10 }, { ...calls, before: -1 }, { ...calls, after: 1_000_000_001 },
+    { ...calls, before: 0.99999 }, { ...calls, after: 0.9999999 }, { ...calls, before: 1e-7 }, { ...calls, before: 1e-310 },
+    { ...calls, before: '6' }, { ...calls, after: null }, { ...calls, unit: undefined },
+    { ...ratio, before: 7 }, { ...ratio, after: 7 }, { ...ratio, before: 1.5 }, { ...ratio, after: 0.5 },
+    ...[undefined, null, 0, -1, 6.5, 1_000_000_001].map(denominator => ({ ...ratio, denominator })),
+    { ...percent, before: 100.1 }, { ...percent, after: 101 },
+  ];
+  const badImpacts: unknown[] = [
+    null, [], {}, { status: 'private-status' }, { ...notMeasured, metrics: [] }, { ...measured, reason: 'private-extra' },
+    { ...measured, metrics: undefined }, { ...measured, metrics: [] },
+    { ...measured, metrics: Array.from({ length: 11 }, (_, i) => ({ ...calls, scope: String(i) })) },
+    { ...measured, metrics: [calls, calls] }, { ...measured, metrics: [calls, { ...calls, scope: 'one' }] },
+    { ...measured, metrics: [{ ...calls, scope: ' One ' }, { ...calls, scope: 'one' }] },
+    ...invalidMetrics.map(metric => ({ ...measured, metrics: [metric] })),
+  ];
+  for (const text of [undefined, null, 1, ' ', '\u200b', '\ud800', 'private-\0', 'private-\n', 'private-\u007f', '📎'.repeat(201)]) {
+    badImpacts.push({ ...measured, condition: text }, { ...measured, evidence: text }, { ...notMeasured, reason: text });
+  }
+  for (const scope of [null, ' ', '\u200b', 'private-\t', '📎'.repeat(121)]) {
+    badImpacts.push({ ...measured, metrics: [{ ...calls, scope }] });
+  }
+  const invalid = [{ ...base, impact: measured }, ...badImpacts.map(impact => ({ ...fix, impact }))];
+  const results = await processReports(dir, invalid.map(args => ['update_papercut', args]));
+  for (const [i, result] of results.entries()) {
+    assert.equal(result.isError, true, 'Expected rejection for case ' + i);
+    assert.doesNotMatch(JSON.stringify(result), /private-|prior-|PC-|No baseline|Replay suite|Same inputs|Synthetic report|📎/);
+  }
+  assert.equal(store.revision(), revision);
   assert.deepEqual(store.get(id), before);
 });
