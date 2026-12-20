@@ -3,9 +3,11 @@ import { execFileSync } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { test, type TestContext } from 'node:test';
 import { chromium } from 'playwright';
 import { startDashboard, PAGE_SIZE } from '../src/dashboard.ts';
+import type { ImpactInput, ImpactMetricInput } from '../src/impact.ts';
 import { openStore } from '../src/store.ts';
 
 test('Chromium opens a report from the list and saves its status through the form', { timeout: 60_000 }, async t => {
@@ -367,16 +369,21 @@ test('live lists, filters and a draft follow MCP writes and repeated resolutions
   await filtered.getByText('No matching reports').waitFor();
   await filtered.getByRole('link', { name: 'Reviewing 1' }).waitFor();
   assert.equal(await filtered.getByRole('link', { name: 'Failure 0' }).getAttribute('aria-current'), 'page');
+  await list.getByText('No comparable tool-call measurements yet').waitFor();
   update('resolved', {
     completion_comment: 'Empty searches now return an empty list.',
     cause: 'Missing first row', resolution: 'Handle empty results', prevention: 'Test an empty page',
+    impact: { status: 'measured', condition: 'Same empty-page search task', evidence: 'Replayed the task before and after', metrics: [{ metric: 'tool_calls', before: 5, after: 2, unit: 'calls/task' }] },
   });
   await detail.getByText('Empty searches now return an empty list.').waitFor();
+  await detail.locator('.impact[data-impact=measured]').waitFor();
   await list.locator('.state[data-status=resolved]').waitFor();
+  await list.locator('.tc-row[data-direction=reduced]').getByText('calls/task saved').waitFor();
   update('resolved', { completion_comment: 'Verified again. No further changes needed.' });
   await detail.getByText('Verified again. No further changes needed.').waitFor();
   await detail.getByText('AI completion comment (no changes)').waitFor();
   assert.deepEqual(await detail.locator('.resolution dd').allTextContents(), ['Missing first row', 'Handle empty results', 'Test an empty page']);
+  assert.equal(await detail.locator('.impact .impact-title').innerText(), 'Quantitative impact (earlier fix)');
   assert.equal(await detail.locator('.fact time').getAttribute('datetime'), store.get(id)?.updated_at);
   assert.equal(await detail.evaluate(() => document.activeElement?.id), 'note');
   writer.setHumanNote(id, '<img src=x onerror=alert(1)>');
@@ -486,4 +493,176 @@ test('live write acknowledgement survives competing commits and failed reads wit
     if (retry) await page.getByText(/Note not saved/).waitFor();
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 375);
   }
+});
+
+function seedImpactStates(store: ReturnType<typeof openStore>, dir: string) {
+  const fix = (summary: string, impact?: ImpactInput, kind: 'failure' | 'inefficiency' = 'inefficiency') => {
+    const r = store.create({ tool: 'Bash tool', kind, summary });
+    store.resolve(r.id, { completion_comment: `Fixed: ${summary}`, cause: 'Overbroad pattern', resolution: 'Narrowed matcher', prevention: 'Regression corpus in CI', ...(impact ? { impact } : {}) });
+    return r;
+  };
+  const measured = (...metrics: ImpactMetricInput[]): ImpactInput => ({ status: 'measured', condition: 'Same 22-command corpus and model, five runs each', evidence: 'Replayed the corpus before and after the fix', metrics });
+  const long = 'destructive-looking-read-only-commands-' + 'with-a-very-long-scope-'.repeat(3);
+  const accuracy = fix('Read-only commands flagged as destructive', measured(
+    { metric: 'misclassification_rate', before: 6, after: 0, unit: 'ratio', denominator: 6, scope: long },
+    { metric: 'misclassification_rate', before: 0, after: 0, unit: 'ratio', denominator: 16, scope: 'truly destructive commands' },
+  ), 'failure');
+  const saved = fix('Search needed many tool calls', measured(
+    { metric: 'tool_calls', before: 12, after: 4, unit: 'calls/task' },
+    { metric: 'duration', before: 14200, after: 5100, unit: 'ms' },
+    { metric: 'tokens', before: 48000, after: 51000, unit: 'tokens/task' },
+    { metric: 'retries', before: 2, after: 2, unit: 'retries/task' },
+  ));
+  const equal = fix('Equal tool calls', measured({ metric: 'tool_calls', before: 4, after: 4, unit: 'calls/run' }));
+  const increased = fix('More tool calls', measured({ metric: 'tool_calls', before: 2, after: 5, unit: 'calls/run' }));
+  const notMeasured = fix('Hard to reproduce flake', { status: 'not_measured', reason: 'The flake did not reproduce often enough to compare runs.' });
+  const legacy = store.create({ tool: 'Bash tool', kind: 'other', summary: 'Legacy fix' });
+  const db = new DatabaseSync(join(dir, 'reports.sqlite'));
+  try {
+    db.prepare("UPDATE reports SET status = 'resolved', cause = 'Legacy cause', resolution = 'Legacy fix', prevention = 'Legacy guard' WHERE id = ?").run(legacy.id);
+  } finally {
+    db.close();
+  }
+  const earlier = fix('Earlier fix then no change', measured({ metric: 'tool_calls', before: 7, after: 2, unit: 'calls/task' }));
+  store.setStatus(earlier.id, 'new');
+  store.resolve(earlier.id, { completion_comment: 'Re-checked; the earlier fix still holds.' });
+  return { accuracy, saved, equal, increased, notMeasured, legacy, earlier };
+}
+
+test('375px light and dark views show the tool-call summary and every impact state without overflow', { timeout: 60_000 }, async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'papercuts-impact-mobile-'));
+  const store = openStore(dir);
+  t.after(() => {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const r = seedImpactStates(store, dir);
+  const dashboard = await startDashboard({ store, port: 0 });
+  t.after(() => dashboard.close());
+  const browser = await chromium.launch();
+  try {
+    for (const colorScheme of ['light', 'dark'] as const) {
+      const page = await browser.newPage({ javaScriptEnabled: false, colorScheme, viewport: { width: 375, height: 800 } });
+      page.setDefaultTimeout(5_000);
+      const width = () => page.evaluate(() => document.documentElement.scrollWidth);
+      const lines = (selector: string) => page.locator(selector).evaluateAll(els => els.map(el => (el as HTMLElement).innerText.replace(/\s+/g, ' ').trim()));
+      try {
+        await page.goto(dashboard.url);
+        const summary = page.locator('.impact-summary');
+        assert.equal(await summary.locator('h2').innerText(), 'Tool-call reduction');
+        assert.equal(await summary.locator('.impact-scope').innerText(), 'All resolved reports');
+        assert.deepEqual(await lines('.tc-row'), [
+          '13 calls/task saved Reduced 19 → 6 (−68.4%) 2 fixes',
+          '+3 calls/run more Increased 6 → 9 (+50%) 2 fixes Mixed: 1 unchanged · 1 increased',
+        ]);
+        assert.match(await summary.locator('.coverage').innerText(), /Measured tool calls: 4 of 7 resolved reports\s+Other metrics only 1\s+Not measured 1\s+Not recorded 1/);
+        assert.match(await summary.locator('.impact-fine').innerText(), /^Assuming one run of each measured scenario \(not cumulative usage\)\./);
+        assert.equal(await page.locator('.report .impact, .report .completion-comment, .report dd').count(), 0);
+        assert.equal(await width(), 375);
+
+        await page.goto(`${dashboard.url}?kind=failure&status=new`);
+        assert.equal(await page.locator('.impact-scope').innerText(), 'Resolved failure reports · not affected by the status filter');
+        assert.equal(await page.locator('.tc-empty').innerText(), 'No comparable tool-call measurements yet');
+        assert.equal(await page.locator('.impact-summary').getByText(/saved/).count(), 0);
+        assert.equal(await width(), 375);
+
+        await page.goto(`${dashboard.url}reports/${r.accuracy.id}`);
+        assert.deepEqual(await lines('.impact .metric-values'), ['6/6 → 0/6 (100% → 0%) −100 pts Improved', '0/16 → 0/16 (0% → 0%) No change']);
+        assert.deepEqual(await page.locator('.impact .impact-cat').allInnerTexts(), ['ACCURACY', 'ACCURACY']);
+        assert.equal(await page.locator('.impact .impact-title').innerText(), 'Quantitative impact');
+        assert.equal(await page.locator('.resolution .note').count(), 0);
+        assert.deepEqual(await page.locator('.resolution dd').allTextContents(), ['Overbroad pattern', 'Narrowed matcher', 'Regression corpus in CI']);
+        assert.equal(await width(), 375);
+
+        await page.goto(`${dashboard.url}reports/${r.saved.id}`);
+        assert.deepEqual(await lines('.impact .metric-values'), [
+          '12 → 4 calls/task −8 calls/task (−66.7%) Improved',
+          '14,200 → 5,100 ms −9,100 ms (−64.1%) Improved',
+          '48,000 → 51,000 tokens/task +3,000 tokens/task (+6.3%) Regressed',
+          '2 → 2 retries/task No change',
+        ]);
+        assert.equal(await width(), 375);
+
+        for (const [report, line] of [[r.equal, '4 → 4 calls/run No change'], [r.increased, '2 → 5 calls/run +3 calls/run (+150%) Regressed']] as const) {
+          await page.goto(`${dashboard.url}reports/${report.id}`);
+          assert.deepEqual(await lines('.impact .metric-values'), [line]);
+          assert.equal(await width(), 375);
+        }
+
+        await page.goto(`${dashboard.url}reports/${r.notMeasured.id}`);
+        assert.equal(await page.locator('.impact').getAttribute('data-impact'), 'not_measured');
+        assert.equal(await page.locator('.impact-badge').innerText(), 'Not measured');
+        assert.equal(await page.locator('.impact .impact-text').innerText(), 'The flake did not reproduce often enough to compare runs.');
+        assert.equal(await width(), 375);
+
+        await page.goto(`${dashboard.url}reports/${r.legacy.id}`);
+        assert.equal(await page.locator('.impact').getAttribute('data-impact'), 'unrecorded');
+        assert.equal(await page.locator('.impact-badge').innerText(), 'Not recorded');
+        assert.equal(await page.locator('.resolution .note').count(), 0);
+        assert.deepEqual(await page.locator('.resolution dd').allTextContents(), ['Legacy cause', 'Legacy fix', 'Legacy guard']);
+        assert.equal(await width(), 375);
+
+        await page.goto(`${dashboard.url}reports/${r.earlier.id}`);
+        assert.equal(await page.locator('.completion-comment .field-label').innerText(), 'AI completion comment (no changes)');
+        assert.equal(await page.locator('.impact .impact-title').innerText(), 'Quantitative impact (earlier fix)');
+        // The preserved-record note comes before both the earlier impact and the postmortem.
+        const order = await page.locator('.resolution').evaluate(el => [...el.children].map(c => c.className || c.tagName));
+        assert.deepEqual(order.slice(1), ['completion-comment', 'note', 'impact', 'DL']);
+        assert.equal(await width(), 375);
+      } finally {
+        await page.close();
+      }
+    }
+  } finally {
+    await browser.close();
+  }
+});
+
+test('live list summary and detail impact follow a separate MCP process without reloading', { timeout: 60_000 }, async t => {
+  const { dir, writer, open } = await liveDashboard(t);
+  const { id } = writer.create({ tool: 'Search', kind: 'inefficiency', summary: 'Search used too many tool calls' });
+  const other = writer.create({ tool: 'Search', kind: 'failure', summary: 'Unrelated open report' });
+  const list = await open('', 375);
+  const scoped = await open('?kind=inefficiency&status=new');
+  const detail = await open('reports/' + id, 375);
+  await list.getByText('No comparable tool-call measurements yet').waitFor();
+  assert.equal(await detail.locator('.impact').count(), 0);
+  const fix = (before: number, after: number, cause: string) => callMcp(dir, 'update_papercut', {
+    id, status: 'resolved', completion_comment: `Cut tool calls (${cause}).`, cause, resolution: 'Batched lookups', prevention: 'Tool-call budget test',
+    impact: { status: 'measured', condition: 'Same search task and model', evidence: 'Counted calls in replayed transcripts', metrics: [{ metric: 'tool_calls', before, after, unit: 'calls/task' }] },
+  });
+
+  fix(9, 3, 'Sequential lookups');
+  await list.locator('.tc-row[data-direction=reduced]').waitFor();
+  assert.equal(await list.locator('.tc-row').innerText().then(s => s.replace(/\s+/g, ' ')), '6 calls/task saved Reduced 9 → 3 (−66.7%) 1 fix');
+  await scoped.locator('.impact-scope').getByText('Resolved inefficiency reports · not affected by the status filter').waitFor();
+  await scoped.locator('.tc-row[data-direction=reduced]').waitFor();
+  await detail.locator('.impact[data-impact=measured] .metric-values').getByText('9 → 3 calls/task').waitFor();
+  assert.equal(await detail.locator('.impact-title').innerText(), 'Quantitative impact');
+
+  // A new verified fix replaces the measurement in both views.
+  fix(4, 6, 'Second regression');
+  await list.locator('.tc-row[data-direction=increased]').waitFor();
+  assert.match(await list.locator('.tc-row').innerText(), /\+2\s+calls\/task more/);
+  assert.equal(await list.locator('.impact-summary').getByText(/saved/).count(), 0);
+  await detail.locator('.metric[data-trend=regressed]').waitFor();
+
+  // A no-change closure keeps the earlier impact, labeled as such.
+  callMcp(dir, 'update_papercut', { id, status: 'resolved', completion_comment: 'Verified again; nothing to change.' });
+  await detail.getByText('Quantitative impact (earlier fix)').waitFor();
+  await detail.getByText('Earlier fix record preserved below.').waitFor();
+
+  // Reopening drops it from the summary but keeps the record on the detail page.
+  callMcp(dir, 'update_papercut', { id, status: 'new' });
+  await list.getByText('No comparable tool-call measurements yet').waitFor();
+  await list.getByText('No reports resolved yet').waitFor();
+  await detail.locator('.status-current[data-status=new]').waitFor();
+  assert.equal(await detail.locator('.impact[data-impact=measured]').count(), 1);
+
+  callMcp(dir, 'update_papercut', { id: other.id, status: 'resolved', completion_comment: 'Could not measure.', cause: 'Race', resolution: 'Lock', prevention: 'Stress test',
+    impact: { status: 'not_measured', reason: 'The race is too rare to compare.' } });
+  await list.getByText(/Measured tool calls: 0 of 1 resolved report\b/).waitFor();
+  await list.locator('.coverage').getByText('Not measured').waitFor();
+  assert.equal(await list.evaluate(() => document.documentElement.scrollWidth), 375);
+  assert.equal(await detail.evaluate(() => document.documentElement.scrollWidth), 375);
 });

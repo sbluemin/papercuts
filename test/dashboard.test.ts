@@ -8,6 +8,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { after, before, describe, it, mock } from 'node:test';
 import { startDashboard, PAGE_SIZE, type Dashboard } from '../src/dashboard.ts';
+import type { ImpactInput, ImpactMetricInput, ToolCallUnit } from '../src/impact.ts';
 import { openStore, type Store } from '../src/store.ts';
 
 // Everything here uses synthetic reports in a throwaway directory. If anything fell back to the
@@ -601,7 +602,7 @@ describe('dashboard', () => {
   });
 
   it('shows a generic error, not internals, when the store fails', async () => {
-    const broken = { list() { throw new Error('SECRET /Users/someone/db failure'); }, get() { throw new Error('SECRET'); }, setStatus() { throw new Error('SECRET'); }, create() { throw new Error('SECRET'); }, close() {} } as unknown as Store;
+    const broken = { list() { throw new Error('SECRET /Users/someone/db failure'); }, counts() { throw new Error('SECRET'); }, impactSummary() { throw new Error('SECRET'); }, get() { throw new Error('SECRET'); }, setStatus() { throw new Error('SECRET'); }, create() { throw new Error('SECRET'); }, close() {} } as unknown as Store;
     const d = await startDashboard({ store: broken, port: 0 });
     const originalError = console.error;
     console.error = () => {};
@@ -662,5 +663,363 @@ describe('dashboard command', () => {
     assert.equal(code, 2);
     assert.match(err, /PAPERCUTS_PORT/);
     assert.throws(() => rmSync(dir, { recursive: false }), /ENOENT/);
+  });
+});
+
+describe('quantitative impact', () => {
+  const root = mkdtempSync(join(tmpdir(), 'papercuts-impact-test-'));
+  let n = 0;
+  const open: Array<{ dash: Dashboard; store: Store }> = [];
+  after(async () => {
+    for (const { dash, store } of open) {
+      await dash.close();
+      store.close();
+    }
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  const tc = (before: number, after: number, unit: ToolCallUnit = 'calls/task', scope?: string): ImpactMetricInput =>
+    ({ metric: 'tool_calls', before, after, unit, ...(scope ? { scope } : {}) });
+  const measured = (...metrics: ImpactMetricInput[]): ImpactInput =>
+    ({ status: 'measured', condition: 'Same synthetic task and model', evidence: 'Replayed the fixture before and after', metrics });
+  const notMeasured = (reason: string): ImpactInput => ({ status: 'not_measured', reason });
+
+  async function fresh() {
+    const dir = join(root, `case-${n++}`);
+    const store = openStore(dir);
+    const dash = await startDashboard({ store, port: 0, dataLabel: 'synthetic impact data' });
+    open.push({ dash, store });
+    const fix = (summary: string, impact?: ImpactInput, kind: 'failure' | 'inefficiency' | 'other' = 'inefficiency') => {
+      const r = store.create({ tool: 'Fixture', kind, summary });
+      store.resolve(r.id, { completion_comment: `Fixed: ${summary}`, cause: `Cause of ${summary}`, resolution: `Fix for ${summary}`, prevention: `Guard for ${summary}`, ...(impact ? { impact } : {}) });
+      return r;
+    };
+    const legacy = (summary: string) => {
+      const r = store.create({ tool: 'Fixture', kind: 'other', summary });
+      const db = new DatabaseSync(join(dir, 'reports.sqlite'));
+      try {
+        db.prepare("UPDATE reports SET status = 'resolved', cause = ?, resolution = ?, prevention = ?, updated_at = ? WHERE id = ?")
+          .run('Legacy cause', 'Legacy fix', 'Legacy guard', new Date().toISOString(), r.id);
+      } finally {
+        db.close();
+      }
+      return r;
+    };
+    const html = async (path = '') => (await raw(dash.url + path)).body;
+    return { store, dash, dir, fix, legacy, html };
+  }
+
+  const section = (html: string, cls: string) => new RegExp(`<section class="${cls}"[\\s\\S]*?</section>`).exec(html)?.[0] ?? '';
+  const plain = (html: string) => html.replace(/<[^>]+>/g, ' ').replace(/&gt;/g, '>').replace(/&lt;/g, '<').replace(/&amp;/g, '&').replace(/\s+/g, ' ').trim();
+  const summaryText = async (html: Promise<string>) => plain(section(await html, 'impact-summary'));
+  const impactOf = (html: string) => /<div class="impact"[\s\S]*?<\/div>/.exec(section(html, 'resolution'))?.[0] ?? '';
+  const SCOPE_NOTE = 'Assuming one run of each measured scenario (not cumulative usage).';
+
+  it('omits the summary on an empty database and shows coverage without inventing "0 saved"', async () => {
+    const empty = await fresh();
+    const home = await empty.html();
+    assert.match(home, /No reports yet/);
+    assert.doesNotMatch(home, /impact-summary|Tool-call reduction/);
+
+    const c = await fresh();
+    c.store.create({ tool: 'Fixture', kind: 'other', summary: 'Still open' });
+    let text = await summaryText(c.html());
+    assert.match(text, /Tool-call reduction All resolved reports/);
+    assert.match(text, /No comparable tool-call measurements yet/);
+    assert.match(text, /No reports resolved yet/);
+
+    c.fix('Accuracy only', measured({ metric: 'misclassification_rate', before: 6, after: 0, unit: 'ratio', denominator: 6 }));
+    c.fix('Skipped measuring', notMeasured('No stable replay harness yet'));
+    const nc = c.store.create({ tool: 'Fixture', kind: 'other', summary: 'Closed as expected' });
+    c.store.resolve(nc.id, { completion_comment: 'Already works as documented.' });
+    c.legacy('Old fix');
+    text = await summaryText(c.html());
+    assert.match(text, /No comparable tool-call measurements yet/);
+    assert.match(text, /Measured tool calls: 0 of 4 resolved reports/);
+    assert.match(text, /Other metrics only 1/);
+    assert.match(text, /Not measured 1/);
+    assert.match(text, /Closed without changes 1/);
+    assert.match(text, /Not recorded 1/);
+    assert.ok(text.includes(SCOPE_NOTE));
+    assert.doesNotMatch(text, /saved|\b0 calls|net change/);
+    assert.match(section(await c.html(), 'impact-summary'), /data-state="none"/);
+  });
+
+  it('sums reduced, equal, increased, mixed and zero-baseline tool calls honestly per unit', async () => {
+    const reduced = await fresh();
+    reduced.fix('A', measured(tc(5, 1)));
+    reduced.fix('B', measured(tc(3, 1)));
+    let text = await summaryText(reduced.html());
+    assert.match(text, /6 calls\/task saved Reduced 8 → 2 \(−75%\) 2 fixes/);
+    assert.match(text, /Measured tool calls: 2 of 2 resolved reports/);
+    assert.ok(text.includes(SCOPE_NOTE));
+    assert.doesNotMatch(text, /Mixed/);
+
+    const equal = await fresh();
+    equal.fix('Equal', measured(tc(4, 4)));
+    equal.fix('Unmeasured', notMeasured('Not reproducible locally'));
+    text = await summaryText(equal.html());
+    assert.match(text, /0 calls\/task net change No net change 4 → 4 \(0%\) 1 fix/);
+    assert.match(text, /Measured tool calls: 1 of 2 resolved reports/);
+    assert.doesNotMatch(text, /saved|No comparable/);
+
+    const increased = await fresh();
+    increased.fix('Worse', measured(tc(2, 5)));
+    text = await summaryText(increased.html());
+    assert.match(text, /\+3 calls\/task more Increased 2 → 5 \(\+150%\) 1 fix/);
+    assert.doesNotMatch(text, /saved|Reduced/);
+
+    const mixed = await fresh();
+    mixed.fix('Better', measured(tc(5, 2)));
+    mixed.fix('Worse', measured(tc(1, 4)));
+    text = await summaryText(mixed.html());
+    assert.match(text, /0 calls\/task net change No net change 6 → 6 \(0%\) 2 fixes Mixed: 1 reduced · 1 increased/);
+    assert.doesNotMatch(text, /saved/);
+
+    const multi = await fresh();
+    multi.fix('Two scopes', measured(tc(6, 2, 'calls/task', 'search'), tc(4, 4, 'calls/task', 'open file')));
+    multi.fix('One more', measured(tc(3, 4)));
+    text = await summaryText(multi.html());
+    assert.match(text, /3 calls\/task saved Reduced 13 → 10 \(−23\.1%\) 2 fixes · 3 measurements Mixed: 1 reduced · 1 unchanged · 1 increased/);
+
+    const zero = await fresh();
+    zero.fix('New calls', measured(tc(0, 3, 'calls/run')));
+    text = await summaryText(zero.html());
+    assert.match(text, /\+3 calls\/run more Increased 0 → 3 1 fix/);
+    assert.doesNotMatch(text, /%\)|Infinity|NaN/);
+  });
+
+  it('never adds calls/task and calls/run together and drops reopened reports', async () => {
+    const c = await fresh();
+    c.fix('Per task', measured(tc(10, 4)));
+    const perRun = c.fix('Per run', measured(tc(20, 5, 'calls/run')));
+    let html = await c.html();
+    let text = await summaryText(Promise.resolve(html));
+    assert.match(text, /6 calls\/task saved Reduced 10 → 4 \(−60%\) 1 fix/);
+    assert.match(text, /15 calls\/run saved Reduced 20 → 5 \(−75%\) 1 fix/);
+    assert.doesNotMatch(text, /\b21\b|\b30\b|\b9\b/);
+    assert.equal(section(html, 'impact-summary').match(/class="tc-row"/g)?.length, 2);
+    assert.ok(section(html, 'impact-summary').indexOf('calls/task') < section(html, 'impact-summary').indexOf('calls/run'));
+
+    c.store.setStatus(perRun.id, 'new');
+    text = await summaryText(c.html());
+    assert.doesNotMatch(text, /calls\/run/);
+    assert.match(text, /Measured tool calls: 1 of 1 resolved report\b/);
+    c.store.setStatus(perRun.id, 'resolved');
+    assert.match(await summaryText(c.html()), /15 calls\/run saved/);
+  });
+
+  it('labels the summary scope explicitly under kind and status filters', async () => {
+    const c = await fresh();
+    c.fix('Failure fix', measured(tc(9, 3)), 'failure');
+    c.fix('Other fix', measured(tc(4, 2)), 'other');
+    c.store.create({ tool: 'Fixture', kind: 'failure', summary: 'Open failure' });
+    assert.match(await summaryText(c.html()), /All resolved reports 8 calls\/task saved/);
+    assert.match(await summaryText(c.html('?kind=failure')), /Resolved failure reports 6 calls\/task saved/);
+    assert.match(await summaryText(c.html('?kind=missing')), /Resolved missing reports No comparable tool-call measurements yet No missing reports resolved yet/);
+    assert.match(await summaryText(c.html('?status=new&kind=failure')), /Resolved failure reports · not affected by the status filter 6 calls\/task saved/);
+    assert.doesNotMatch(await summaryText(c.html('?status=resolved')), /not affected/);
+    for (let i = 0; i < PAGE_SIZE; i++) c.store.create({ tool: 'Fixture', kind: 'other', summary: `filler ${i}` });
+    assert.doesNotMatch(await c.html('?page=2'), /impact-summary/);
+    // List rows stay free of verbose impact text.
+    const list = await c.html();
+    assert.doesNotMatch(list, /Quantitative impact|Same synthetic task|Replayed the fixture|class="impact"/);
+  });
+
+  it('renders accuracy ratios, every metric kind and honest trends on the detail page', async () => {
+    const c = await fresh();
+    const pr = c.fix('Misclassification', measured(
+      { metric: 'misclassification_rate', before: 6, after: 0, unit: 'ratio', denominator: 6, scope: 'shell commands' },
+      { metric: 'misclassification_rate', before: 0, after: 0, unit: 'ratio', denominator: 16, scope: 'read-only commands' },
+    ));
+    let html = await c.html(`reports/${pr.id}`);
+    let block = impactOf(html);
+    let text = plain(block);
+    assert.match(block, /data-impact="measured"/);
+    assert.match(text, /^Quantitative impact Measured Accuracy Misclassification rate shell commands 6\/6 → 0\/6 \(100% → 0%\) −100 pts Improved Accuracy Misclassification rate read-only commands 0\/16 → 0\/16 \(0% → 0%\) No change Condition Same synthetic task and model Evidence Replayed the fixture before and after$/);
+    const res = section(html, 'resolution');
+    assert.deepEqual(res.match(/<dd\b/g)?.length, 3);
+    assert.doesNotMatch(res, /class="note"/);
+    assert.ok(res.indexOf('class="completion-comment"') < res.indexOf('class="impact"'));
+    assert.ok(res.indexOf('class="impact"') < res.indexOf('<dl>'));
+
+    const all = c.fix('Everything', measured(
+      tc(12, 4),
+      { metric: 'retries', before: 3, after: 0, unit: 'retries/task' },
+      { metric: 'duration', before: 1200, after: 300, unit: 'ms' },
+      { metric: 'tokens', before: 12000, after: 4500, unit: 'tokens/task' },
+      { metric: 'context_size', before: 80000, after: 96000, unit: 'chars' },
+      { metric: 'task_success_rate', before: 40, after: 90, unit: '%', scope: 'all cases' },
+      { metric: 'task_success_rate', before: 2, after: 1, unit: 'ratio', denominator: 4, scope: 'hard cases' },
+    ));
+    text = plain(impactOf(await c.html(`reports/${all.id}`)));
+    for (const expected of [
+      'Efficiency Tool calls 12 → 4 calls/task −8 calls/task (−66.7%) Improved',
+      'Efficiency Retries 3 → 0 retries/task −3 retries/task (−100%) Improved',
+      'Efficiency Duration 1,200 → 300 ms −900 ms (−75%) Improved',
+      'Cost Token usage 12,000 → 4,500 tokens/task −7,500 tokens/task (−62.5%) Improved',
+      'Cost Context consumption 80,000 → 96,000 chars +16,000 chars (+20%) Regressed',
+      'Accuracy Task success rate all cases 40% → 90% +50 pts Improved',
+      'Accuracy Task success rate hard cases 2/4 → 1/4 (50% → 25%) −25 pts Regressed',
+    ]) assert.ok(text.includes(expected), `${expected}\n in ${text}`);
+  });
+
+  it('shows not-measured, unrecorded and earlier-fix impact without looking like a new result', async () => {
+    const c = await fresh();
+    const nm = c.fix('Not measured', notMeasured('No replay harness for this tool yet'));
+    let html = await c.html(`reports/${nm.id}`);
+    assert.equal(plain(impactOf(html)), 'Quantitative impact Not measured Reason No replay harness for this tool yet');
+    assert.match(impactOf(html), /data-impact="not_measured"/);
+
+    const old = c.legacy('Legacy fix');
+    html = await c.html(`reports/${old.id}`);
+    const legacyBlock = impactOf(html);
+    assert.match(legacyBlock, /data-impact="unrecorded"/);
+    assert.match(plain(legacyBlock), /^Quantitative impact Not recorded No before\/after measurement/);
+    assert.doesNotMatch(plain(legacyBlock), /\b0\b/);
+    assert.doesNotMatch(section(html, 'resolution'), /class="note"/);
+    assert.equal(section(html, 'resolution').match(/<dd\b/g)?.length, 3);
+
+    const nc = c.store.create({ tool: 'Fixture', kind: 'other', summary: 'No change only' });
+    c.store.resolve(nc.id, { completion_comment: 'Works as designed.' });
+    html = await c.html(`reports/${nc.id}`);
+    assert.match(section(html, 'resolution'), /AI completion comment \(no changes\)[\s\S]*No earlier fix was recorded\./);
+    assert.equal(impactOf(html), '');
+
+    const earlier = c.fix('Earlier measured', measured(tc(7, 2)));
+    c.store.setStatus(earlier.id, 'new');
+    c.store.resolve(earlier.id, { completion_comment: 'Re-checked; earlier fix holds.' });
+    assert.equal(c.store.get(earlier.id)?.completion_outcome, 'no_change');
+    html = await c.html(`reports/${earlier.id}`);
+    let res = section(html, 'resolution');
+    const preserved = 'Earlier fix record preserved below.';
+    assert.ok(res.includes('AI completion comment (no changes)'));
+    assert.ok(res.indexOf(preserved) > 0 && res.indexOf(preserved) < res.indexOf('class="impact"'));
+    assert.ok(res.indexOf('class="impact"') < res.indexOf('<dl>'));
+    assert.match(impactOf(html), /data-earlier=""/);
+    assert.match(plain(impactOf(html)), /^Quantitative impact \(earlier fix\) Measured Efficiency Tool calls 7 → 2 calls\/task −5 calls\/task \(−71\.4%\) Improved/);
+    // A fresh improved record is labeled as the current result.
+    assert.match(plain(impactOf(await c.html(`reports/${nm.id}`))), /^Quantitative impact Not measured/);
+    assert.doesNotMatch(await c.html(`reports/${nm.id}`), /earlier fix\)|data-earlier/);
+    // The preserved measurement still counts once in the summary, as the earlier fix's result.
+    assert.match(await summaryText(c.html()), /5 calls\/task saved Reduced 7 → 2/);
+
+    const earlierLegacy = c.legacy('Earlier legacy');
+    c.store.resolve(earlierLegacy.id, { completion_comment: 'Still fine.' });
+    html = await c.html(`reports/${earlierLegacy.id}`);
+    res = section(html, 'resolution');
+    assert.ok(res.indexOf(preserved) < res.indexOf('class="impact"'));
+    assert.match(plain(impactOf(html)), /^Quantitative impact \(earlier fix\) Not recorded/);
+  });
+
+  it('never shows a tiny non-zero percentage or point change as 0', async () => {
+    const c = await fresh();
+    const ratio = c.fix('Tiny ratio', measured(
+      { metric: 'misclassification_rate', before: 1, after: 0, unit: 'ratio', denominator: 10000, scope: 'large corpus' },
+      { metric: 'misclassification_rate', before: 1, after: 0, unit: 'ratio', denominator: 1000000, scope: 'huge corpus' },
+      { metric: 'misclassification_rate', before: 1, after: 0, unit: 'ratio', denominator: 200, scope: 'small corpus' },
+    ));
+    let text = plain(impactOf(await c.html(`reports/${ratio.id}`)));
+    assert.ok(text.includes('1/10,000 → 0/10,000 (0.01% → 0%) −0.01 pts Improved'), text);
+    assert.ok(text.includes('1/1,000,000 → 0/1,000,000 (<0.001% → 0%) −<0.001 pts Improved'), text);
+    assert.ok(text.includes('1/200 → 0/200 (0.5% → 0%) −0.5 pts Improved'), text);
+    assert.doesNotMatch(text, /\(0% → 0%\)|[−+]0 pts/);
+
+    const calls = c.fix('Tiny calls', measured(tc(10000, 9999), { metric: 'tokens', before: 100000, after: 99999, unit: 'tokens/run' }, { metric: 'duration', before: 1000, after: 995, unit: 'ms' }));
+    text = plain(impactOf(await c.html(`reports/${calls.id}`)));
+    assert.ok(text.includes('10,000 → 9,999 calls/task −1 calls/task (−0.01%) Improved'), text);
+    assert.ok(text.includes('100,000 → 99,999 tokens/run −1 tokens/run (−0.001%) Improved'), text);
+    assert.ok(text.includes('1,000 → 995 ms −5 ms (−0.5%) Improved'), text);
+    assert.doesNotMatch(text, /[−+]0%/);
+    const summary = await summaryText(c.html());
+    assert.match(summary, /1 calls\/task saved Reduced 10,000 → 9,999 \(−0\.01%\) 1 fix/);
+    assert.doesNotMatch(summary, /\(0%\)|[−+]0%/);
+
+    const huge = await fresh();
+    huge.fix('Ultra small', measured(tc(1000000, 999999, 'calls/run')));
+    assert.match(await summaryText(huge.html()), /1 calls\/run saved Reduced 1,000,000 → 999,999 \(−<0\.001%\)/);
+
+    const fractional = await fresh();
+    const fracReport = fractional.fix('Fractional delta', measured(
+      tc(1, 0.999),
+      { metric: 'misclassification_rate', before: 0.0001, after: 0, unit: '%', scope: 'near zero' },
+      { metric: 'misclassification_rate', before: 0.25, after: 0.35, unit: '%', scope: 'two decimals' },
+      { metric: 'task_success_rate', before: 99.99, after: 100, unit: '%', scope: 'direct percent' },
+      { metric: 'task_success_rate', before: 9999, after: 10000, unit: 'ratio', denominator: 10000, scope: 'high ratio' },
+      { metric: 'duration', before: 0.0001, after: 1_000_000_000, unit: 'ms' },
+    ));
+    const fracDetail = plain(impactOf(await fractional.html(`reports/${fracReport.id}`)));
+    assert.ok(fracDetail.includes('1 → 0.999 calls/task −0.001 calls/task (−0.1%) Improved'), fracDetail);
+    assert.ok(fracDetail.includes('0.0001% → 0% −0.0001 pts Improved'), fracDetail);
+    assert.ok(fracDetail.includes('0.25% → 0.35% +0.1 pts Regressed'), fracDetail);
+    assert.ok(fracDetail.includes('99.99% → 100% +0.01 pts Improved'), fracDetail);
+    assert.ok(fracDetail.includes('9,999/10,000 → 10,000/10,000 (99.99% → 100%) +0.01 pts Improved'), fracDetail);
+    assert.doesNotMatch(fracDetail, /\b1 → 1\b|100% → 100%|0\.3% → 0\.4%|(?<![\d.])0 pts|∞/);
+    assert.match(await summaryText(fractional.html()), /0\.001 calls\/task saved Reduced 1 → 0\.999 \(−0\.1%\) 1 fix/);
+  });
+
+  it('escapes HTML and neutralizes bidi characters in impact text, and never shows a rejected stored record', async () => {
+    const c = await fresh();
+    const evil = '<script>alert(1)</script><img src=x onerror=1>\u202Espoof\u2066x\u2069';
+    const m = c.fix('Measured xss', {
+      status: 'measured', condition: evil + ' condition', evidence: evil + ' evidence',
+      metrics: [tc(3, 1, 'calls/task', evil)],
+    });
+    const nm = c.fix('Reason xss', notMeasured(evil + ' reason'));
+    const escaped = '&lt;script&gt;alert(1)&lt;/script&gt;&lt;img src=x onerror=1&gt;\uFFFDspoof\uFFFDx\uFFFD';
+    for (const id of [m.id, nm.id]) {
+      const html = await raw(`${c.dash.url}reports/${id}`);
+      assertOnlyDashboardScript(html.body);
+      assert.doesNotMatch(html.body, /[\u202A-\u202E\u2066-\u2069]/);
+      assert.ok(impactOf(html.body).includes(escaped));
+    }
+    const block = impactOf((await raw(`${c.dash.url}reports/${m.id}`)).body);
+    for (const suffix of [' condition', ' evidence']) assert.ok(block.includes(escaped + suffix));
+    assert.ok(block.includes(`<span class="metric-scope">${escaped}</span>`));
+    assert.doesNotMatch(await c.html(), /&lt;script&gt;alert\(1\)|spoof/);
+
+    // Control characters written straight into the database are rejected on read: shown as not recorded.
+    const db = new DatabaseSync(join(c.dir, 'reports.sqlite'));
+    try {
+      db.prepare('UPDATE reports SET impact_json = ? WHERE id = ?').run(JSON.stringify({ status: 'not_measured', reason: 'bell\u0007<b>x</b>' }), nm.id);
+    } finally {
+      db.close();
+    }
+    const tampered = await c.html(`reports/${nm.id}`);
+    assert.doesNotMatch(tampered, /\u0007|<b>x/);
+    assert.match(impactOf(tampered), /data-impact="unrecorded"/);
+  });
+
+  it('keeps impact through manual status changes and live revisions', async () => {
+    const c = await fresh();
+    const r = c.fix('Kept', measured(tc(8, 3)));
+    const saved = c.store.get(r.id)?.impact;
+    const page = await raw(`${c.dash.url}reports/${r.id}`);
+    const token = tokenOf(page.body);
+    const o = c.dash.url.slice(0, -1);
+    for (const status of ['new', 'reviewing', 'resolved'] as const) {
+      const res = await raw(`${o}/reports/${r.id}/status`, {
+        method: 'POST', headers: { origin: o, 'content-type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({ csrf: token, status }).toString(),
+      });
+      assert.equal(res.status, 303);
+      assert.deepEqual(c.store.get(r.id)?.impact, saved);
+      assert.match(plain(impactOf(await c.html(`reports/${r.id}`))), /8 → 3 calls\/task −5 calls\/task/);
+      const summary = await summaryText(c.html());
+      if (status === 'resolved') assert.match(summary, /5 calls\/task saved/);
+      else assert.match(summary, /No comparable tool-call measurements yet/);
+    }
+    // A write from another connection changes the revision the live client polls.
+    const first = await raw(c.dash.url);
+    const writer = openStore(join(root, `case-${n - 1}`));
+    try {
+      c.fix('Another', measured(tc(2, 1)));
+      writer.setStatus(r.id, 'new');
+      const next = await raw(c.dash.url, { headers: { 'Papercuts-Revision': String(first.headers['papercuts-revision']) } });
+      assert.equal(next.status, 200);
+      assert.match(plain(section(next.body, 'impact-summary')), /1 calls\/task saved Reduced 2 → 1/);
+    } finally {
+      writer.close();
+    }
   });
 });

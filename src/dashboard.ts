@@ -16,6 +16,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import type { AddressInfo } from 'node:net';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { IMPACT_MAX_DECIMALS, metricSpecs, metricTrend, roundMetric, type ImpactCategory, type ImpactMetric, type ImpactSummary, type MetricTrend, type ToolCallUnitSummary } from './impact.ts';
 import { isKind, isReportId, isStatus, kinds, openStore, statuses, type Kind, type Report, type Status, type Store } from './store.ts';
 
 export const DEFAULT_PORT = 4317;
@@ -126,6 +127,126 @@ function notice(title: string, message: string, dataLabel: string, action = '<a 
   return shell(title, `<section class="notice"><h1>${text(title)}</h1><p>${text(message)}</p><p>${action}</p></section>`, dataLabel, false);
 }
 
+// ---------- quantitative impact ----------
+
+const categoryLabel: Record<ImpactCategory, string> = { accuracy: 'Accuracy', efficiency: 'Efficiency', cost: 'Cost' };
+const trendLabel: Record<MetricTrend, string> = { improved: 'Improved', unchanged: 'No change', regressed: 'Regressed' };
+const MINUS = '\u2212';
+
+// Valid values have at most IMPACT_MAX_DECIMALS decimal places, so formatting with
+// that precision preserves distinct before/after values (e.g. 1 → 0.999).
+function num(value: number): string {
+  const shown = value.toLocaleString('en-US', { maximumFractionDigits: IMPACT_MAX_DECIMALS });
+  return shown === '0' && value !== 0 ? value.toLocaleString('en-US', { maximumSignificantDigits: 2 }) : shown;
+}
+// Adaptive precision for computed percentages: never round a non-zero value to 0% or a sub-100% ratio to 100%.
+function pctNumber(value: number): string {
+  if (value === 0) return '0';
+  if (value < 0.001) return '&lt;0.001'; // HTML-escaped: these fragments go straight into markup
+  if (value > 99.999 && value < 100) return '&gt;99.999';
+  const distance = value > 99 && value < 100 ? 100 - value : value;
+  return value.toLocaleString('en-US', { maximumFractionDigits: distance >= 0.1 ? 1 : distance >= 0.01 ? 2 : 3 });
+}
+const percent = (value: number) => pctNumber(value) + '%';
+const signed = (value: number, format: (n: number) => string = num) =>
+  value < 0 ? MINUS + format(-value) : value > 0 ? '+' + format(value) : format(0);
+const plural = (n: number, one: string, many: string) => `${n.toLocaleString('en-US')} ${n === 1 ? one : many}`;
+
+function toolCallRow(u: ToolCallUnitSummary): string {
+  const unit = esc(u.unit);
+  // Derived from the exact totals so a tiny non-zero change cannot round to 0% or overflow.
+  const rawPct = u.beforeTotal > 0 ? (u.netDelta / u.beforeTotal) * 100 : Number.NaN;
+  const change = u.beforeTotal > 0 && (u.direction === 'unchanged' || Number.isFinite(rawPct))
+    ? ` (${u.direction === 'unchanged' ? '0%' : signed(rawPct, percent)})`
+    : '';
+  const figure = u.direction === 'reduced'
+    ? `<strong class="tc-value">${num(u.savedTotal)}</strong> <span class="tc-label">${unit} saved</span>`
+    : u.direction === 'increased'
+      ? `<strong class="tc-value">+${num(u.netDelta)}</strong> <span class="tc-label">${unit} more</span>`
+      : `<strong class="tc-value">0</strong> <span class="tc-label">${unit} net change</span>`;
+  const badge = u.direction === 'reduced' ? 'Reduced' : u.direction === 'increased' ? 'Increased' : 'No net change';
+  const scope = plural(u.reportCount, 'fix', 'fixes') + (u.measurementCount === u.reportCount ? '' : ` · ${plural(u.measurementCount, 'measurement', 'measurements')}`);
+  const parts = ([[u.reducedMeasurements, 'reduced'], [u.unchangedMeasurements, 'unchanged'], [u.increasedMeasurements, 'increased']] as const)
+    .filter(([n]) => n > 0);
+  const mixed = parts.length > 1 ? `<p class="tc-mix">Mixed: ${parts.map(([n, label]) => `${n} ${label}`).join(' · ')}</p>` : '';
+  return `<li class="tc-row" data-direction="${u.direction}" data-unit="${unit}"><p class="tc-figure">${figure}<span class="trend" data-direction="${u.direction}">${badge}</span></p>
+<p class="tc-detail"><span class="tc-range">${num(u.beforeTotal)} → ${num(u.afterTotal)}${change}</span><span class="tc-count">${scope}</span></p>${mixed}</li>`;
+}
+
+function impactSummary(summary: ImpactSummary, kind: Kind | undefined, status: Status | undefined): string {
+  const scope = kind ? `Resolved ${kindLabel[kind].toLowerCase()} reports` : 'All resolved reports';
+  const statusNote = status && status !== 'resolved' ? ' · not affected by the status filter' : '';
+  const body = summary.toolCallsByUnit.length === 0
+    ? `<p class="tc-empty">No comparable tool-call measurements yet</p>`
+    : `<ul class="tc-units">${summary.toolCallsByUnit.map(toolCallRow).join('')}</ul>`;
+  const coverage = summary.resolvedTotal === 0
+    ? `<li>No ${kind ? kindLabel[kind].toLowerCase() + ' ' : ''}reports resolved yet</li>`
+    : [
+      `<li class="coverage-main">Measured tool calls: <strong>${summary.measuredToolCalls}</strong> of ${plural(summary.resolvedTotal, 'resolved report', 'resolved reports')}</li>`,
+      ...([[summary.measuredOtherOnly, 'Other metrics only'], [summary.notMeasured, 'Not measured'], [summary.noChangeOnly, 'Closed without changes'], [summary.unrecorded, 'Not recorded']] as const)
+        .filter(([n]) => n > 0).map(([n, label]) => `<li>${label} <strong>${n}</strong></li>`),
+    ].join('');
+  return `<section class="impact-summary" aria-labelledby="impact-summary-h" data-state="${summary.toolCallsByUnit.length ? 'measured' : 'none'}">
+<header class="impact-summary-head"><h2 id="impact-summary-h">Tool-call reduction</h2><p class="impact-scope">${scope}${statusNote}</p></header>
+${body}
+<ul class="coverage">${coverage}</ul>
+<p class="impact-fine">Assuming one run of each measured scenario (not cumulative usage). Adds up only same-condition before → after tool-call measurements on resolved reports, kept separate per unit.</p>
+</section>`;
+}
+
+function metricValues(m: ImpactMetric): string {
+  if (m.unit === 'ratio') {
+    const den = m.denominator ?? 1;
+    const share = (n: number) => percent((n / den) * 100);
+    return `${num(m.before)}/${num(den)} → ${num(m.after)}/${num(den)} (${share(m.before)} → ${share(m.after)})`;
+  }
+  if (m.unit === '%') return `${num(m.before)}% → ${num(m.after)}%`;
+  return `${num(m.before)} → ${num(m.after)} ${esc(m.unit)}`;
+}
+
+function metricDelta(m: ImpactMetric): string {
+  if (m.before === m.after) return '';
+  const diff = m.after - m.before;
+  if (m.unit === '%') {
+    return `${signed(roundMetric(diff, IMPACT_MAX_DECIMALS), num)} pts`;
+  }
+  if (m.unit === 'ratio') {
+    const points = (diff / (m.denominator ?? 1)) * 100;
+    return `${signed(points, pctNumber)} pts`;
+  }
+  const rawPct = m.before > 0 ? (diff / m.before) * 100 : Number.NaN;
+  const relative = Number.isFinite(rawPct) ? ` (${signed(rawPct, percent)})` : '';
+  return `${signed(roundMetric(diff, IMPACT_MAX_DECIMALS))} ${esc(m.unit)}${relative}`;
+}
+
+function impactBlock(r: Report, hasPostmortem: boolean, earlier: boolean): string {
+  const title = earlier ? 'Quantitative impact (earlier fix)' : 'Quantitative impact';
+  const head = (state: string, badge: string) =>
+    `<p class="impact-head"><span class="impact-title">${title}</span> <span class="impact-badge" data-impact="${state}">${badge}</span></p>`;
+  const field = (label: string, value: string) =>
+    `<p class="impact-field"><span class="impact-label">${label}</span><span class="impact-text">${text(value)}</span></p>`;
+  const impact = r.impact;
+  if (impact === null) {
+    if (!hasPostmortem) return '';
+    return `\n<div class="impact" data-impact="unrecorded"${earlier ? ' data-earlier=""' : ''}>${head('unrecorded', 'Not recorded')}
+<p class="impact-text impact-muted">No before/after measurement was saved with this fix. It may predate impact tracking.</p></div>`;
+  }
+  if (impact.status === 'not_measured') {
+    return `\n<div class="impact" data-impact="not_measured"${earlier ? ' data-earlier=""' : ''}>${head('not_measured', 'Not measured')}
+${field('Reason', impact.reason)}</div>`;
+  }
+  const metrics = impact.metrics.map(m => {
+    const trend = metricTrend(m);
+    const delta = metricDelta(m);
+    return `<li class="metric" data-metric="${esc(m.metric)}" data-trend="${trend}"><p class="metric-head"><span class="impact-cat" data-category="${esc(m.category)}">${categoryLabel[m.category] ?? text(m.category)}</span><span class="metric-name">${esc(metricSpecs[m.metric]?.label ?? m.metric)}</span>${m.scope ? `<span class="metric-scope">${text(m.scope)}</span>` : ''}</p>
+<p class="metric-values"><span class="metric-change">${metricValues(m)}</span>${delta ? `<span class="metric-delta">${delta}</span>` : ''}<span class="trend" data-trend="${trend}">${trendLabel[trend]}</span></p></li>`;
+  }).join('');
+  return `\n<div class="impact" data-impact="measured"${earlier ? ' data-earlier=""' : ''}>${head('measured', 'Measured')}
+<ul class="impact-metrics">${metrics}</ul>
+${field('Condition', impact.condition)}
+${field('Evidence', impact.evidence)}</div>`;
+}
+
 function renderList(store: Store, view: ListView, dataLabel: string): string {
   const { status, kind, page } = view;
   const rows = store.list(PAGE_SIZE + 1, (page - 1) * PAGE_SIZE, status, kind);
@@ -152,7 +273,10 @@ function renderList(store: Store, view: ListView, dataLabel: string): string {
   const pager = page > 1 || hasMore
     ? `<nav class="pager" aria-label="Pages">${page > 1 ? `<a href="${pageHref(page - 1)}" rel="prev">Newer</a>` : '<span></span>'}<span class="page-num">Page ${page}</span>${hasMore ? `<a href="${pageHref(page + 1)}" rel="next">Older</a>` : '<span></span>'}</nav>`
     : '';
-  return shell('Papercuts reports', filters(view, store.counts()) + content + pager, dataLabel);
+  const counts = store.counts();
+  // The tool-call summary stays off the brand-new empty screen and later pages.
+  const summary = page === 1 && counts.some(row => row.total > 0) ? impactSummary(store.impactSummary(kind), kind, status) : '';
+  return shell('Papercuts reports', filters(view, counts) + summary + content + pager, dataLabel);
 }
 
 function renderDetail(r: Report, csrf: string, saved: Status | 'note' | null, dataLabel: string, query: string): string {
@@ -177,7 +301,7 @@ function renderDetail(r: Report, csrf: string, saved: Status | 'note' | null, da
 <dt>Recurrence prevention</dt><dd class="details">${text(r.prevention ?? '')}</dd>
 </dl>`;
   const record = r.completion_comment === null && !hasPostmortem ? '' : `<section class="resolution" aria-labelledby="resolution-h">
-<h2 id="resolution-h">Last recorded resolution</h2>${commentBlock}${outcomeNote}${postmortemBlock}
+<h2 id="resolution-h">Last recorded resolution</h2>${commentBlock}${outcomeNote}${impactBlock(r, hasPostmortem, noChange && hasPostmortem)}${postmortemBlock}
 </section>`;
   const buttons = statuses.map(s => s === st
     ? `<button type="button" disabled aria-current="true" class="status-current" data-status="${s}">${esc(statusLabel[s])}</button>`
@@ -218,9 +342,9 @@ ${record}
   return shell(`${clean(r.summary).slice(0, 80)} (Papercuts)`, body, dataLabel);
 }
 
-const css = `:root{color-scheme:light dark;--bg:#fafaf9;--surface:#f2f2ef;--ink:#18181b;--muted:#5c5c66;--hairline:#e6e6e2;--hairline-strong:#c9c9c2;--status-new:var(--muted);--status-reviewing:#9a5b00;--status-resolved:#18634b;--focus:#1d4ed8;
+const css = `:root{color-scheme:light dark;--bg:#fafaf9;--surface:#f2f2ef;--ink:#18181b;--muted:#5c5c66;--hairline:#e6e6e2;--hairline-strong:#c9c9c2;--status-new:var(--muted);--status-reviewing:#9a5b00;--status-resolved:#18634b;--regressed:#b42331;--focus:#1d4ed8;
 --sans:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif;--mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
-@media (prefers-color-scheme:dark){:root{--bg:#131315;--surface:#1c1c20;--ink:#ececef;--muted:#9898a3;--hairline:#27272c;--hairline-strong:#3d3d45;--status-new:var(--muted);--status-reviewing:#eab308;--status-resolved:#34d399;--focus:#7aa2ff}}
+@media (prefers-color-scheme:dark){:root{--bg:#131315;--surface:#1c1c20;--ink:#ececef;--muted:#9898a3;--hairline:#27272c;--hairline-strong:#3d3d45;--status-new:var(--muted);--status-reviewing:#eab308;--status-resolved:#34d399;--regressed:#ff928e;--focus:#7aa2ff}}
 *{box-sizing:border-box}
 html{-webkit-text-size-adjust:100%}
 body{margin:0;background:var(--bg);color:var(--ink);font:1rem/1.6 var(--sans);-webkit-font-smoothing:antialiased}
@@ -332,6 +456,47 @@ button:disabled:not(.status-current){opacity:.6;cursor:wait}
 .facts dd{margin:0;color:var(--ink);overflow-wrap:anywhere}
 .foot{border-top:1px solid var(--hairline);padding:1.25rem 0 2.5rem;color:var(--muted);font-size:.78rem}
 .foot p{margin:0;overflow-wrap:anywhere}
+.impact-summary{margin:1.25rem 0 .5rem;padding:1rem 1.1rem 1.05rem;border-radius:8px;background:var(--surface)}
+.impact-summary-head{display:flex;flex-wrap:wrap;align-items:baseline;justify-content:space-between;gap:.1rem 1rem}
+.impact-summary h2{font-size:.95rem;letter-spacing:-.005em}
+.impact-scope{margin:0;font-size:.8rem;color:var(--muted)}
+.tc-units{list-style:none;margin:.7rem 0 0;padding:0;display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,15rem),1fr));gap:.75rem 1.5rem}
+.tc-row{min-width:0}
+.tc-figure{margin:0;display:flex;flex-wrap:wrap;align-items:baseline;gap:.15rem .5rem}
+.tc-value{font-size:1.65rem;line-height:1.15;font-weight:650;letter-spacing:-.03em;font-variant-numeric:tabular-nums}
+.tc-row[data-direction=reduced] .tc-value{color:var(--status-resolved)}
+.tc-row[data-direction=increased] .tc-value{color:var(--regressed)}
+.tc-label{font-size:.9rem;font-weight:500}
+.tc-detail{margin:.15rem 0 0;display:flex;flex-wrap:wrap;gap:0 .9rem;font-size:.84rem;color:var(--muted);font-variant-numeric:tabular-nums}
+.tc-range{color:var(--ink)}
+.tc-mix{margin:.1rem 0 0;font-size:.8rem;color:var(--muted)}
+.tc-empty{margin:.6rem 0 0;font-size:1.02rem;font-weight:600}
+.coverage{list-style:none;margin:.75rem 0 0;padding:.65rem 0 0;border-top:1px solid var(--hairline-strong);display:flex;flex-wrap:wrap;gap:.15rem 1.1rem;font-size:.82rem;color:var(--muted);font-variant-numeric:tabular-nums}
+.coverage strong{color:var(--ink);font-weight:600}
+.coverage-main{color:var(--ink)}
+.impact-fine{margin:.4rem 0 0;font-size:.76rem;line-height:1.5;color:var(--muted)}
+.trend{display:inline-flex;align-items:center;gap:.35rem;font-size:.75rem;font-weight:600;white-space:nowrap;color:var(--muted)}
+.trend::before{content:"";width:6px;height:6px;border-radius:999px;background:currentColor}
+.trend:is([data-trend=improved],[data-direction=reduced]){color:var(--status-resolved)}
+.trend:is([data-trend=regressed],[data-direction=increased]){color:var(--regressed)}
+.impact{margin:1.25rem 0 0;padding:.8rem .95rem .9rem;border:1px solid var(--hairline-strong);border-radius:6px}
+.impact-head{margin:0;display:flex;flex-wrap:wrap;align-items:baseline;justify-content:space-between;gap:.2rem .75rem}
+.impact-title,.impact-label{font-size:.85rem;font-weight:600;color:var(--muted)}
+.impact-badge{font-size:.75rem;font-weight:600;padding:.05rem .5rem;border-radius:999px;background:var(--surface);color:var(--muted);white-space:nowrap}
+.impact-badge[data-impact=measured]{color:var(--ink)}
+.impact-metrics{list-style:none;margin:.35rem 0 0;padding:0}
+.metric{padding:.6rem 0;border-bottom:1px solid var(--hairline);min-width:0}
+.metric-head{margin:0;display:flex;flex-wrap:wrap;align-items:baseline;gap:.1rem .6rem;font-size:.9rem}
+.impact-cat{font-size:.7rem;font-weight:600;letter-spacing:.06em;text-transform:uppercase;color:var(--muted)}
+.metric-name{font-weight:600}
+.metric-scope{color:var(--muted);overflow-wrap:anywhere;min-width:0}
+.metric-values{margin:.15rem 0 0;display:flex;flex-wrap:wrap;align-items:baseline;gap:.1rem .85rem;font-size:.92rem;font-variant-numeric:tabular-nums}
+.metric-change{overflow-wrap:anywhere}
+.metric-delta{color:var(--muted);font-size:.85rem}
+.impact-field{margin:.6rem 0 0}
+.impact-label{display:block;margin:0 0 .1rem}
+.impact-text{display:block;white-space:pre-wrap;overflow-wrap:anywhere;max-width:66ch}
+.impact-muted{margin:.35rem 0 0;color:var(--muted);font-size:.9rem}
 @media (max-width:43rem){
 .kinds ul{display:grid;grid-template-columns:repeat(3,auto)}
 .kinds a{flex-wrap:wrap;row-gap:0}
