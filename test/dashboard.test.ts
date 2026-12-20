@@ -97,6 +97,22 @@ describe('dashboard', () => {
     assert.equal(res.body.match(/https?:\/\//g), null);
   });
 
+  it('marks full report IDs for copying in the list and detail views', async () => {
+    const list = (await raw(`${base}/`)).body;
+    assert.ok(list.includes(`<span class="id" data-copy-id="${ids.plain}" title="${ids.plain}">${ids.plain.slice(0, 11)}</span>`));
+    const detail = (await raw(`${base}/reports/${ids.plain}`)).body;
+    assert.ok(detail.includes(`<dt>Report ID</dt><dd class="id" data-copy-id="${ids.plain}" title="${ids.plain}">${ids.plain}</dd>`));
+    // The ID is never inside the report link, so copying cannot open the report.
+    assert.doesNotMatch(list, /<a [^>]*>[^<]*<span class="id"/);
+    const script = (await raw(`${base}/assets/dashboard.js`)).body;
+    assert.match(script, /navigator\.clipboard\.writeText/);
+    const css = (await raw(`${base}/assets/dashboard.css`)).body;
+    // Global button styles (filled hover, touch height) are reset for the inline ID.
+    assert.match(css, /button\.copy-id\{display:inline;[^}]*min-height:0/);
+    assert.match(css, /button\.copy-id:hover:not\(:disabled\)\{background:none/);
+    assert.match(css, /#copy-toast\[data-state=error\]\{background:var\(--regressed\);color:var\(--bg\)\}/);
+  });
+
   it('sends hardening headers and no CORS headers', async () => {
     const res = await raw(`${base}/`, { headers: { origin: 'https://evil.example' } });
     assert.match(String(res.headers['content-security-policy']), /default-src 'none'/);
