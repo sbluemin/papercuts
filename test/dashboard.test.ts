@@ -28,6 +28,12 @@ function raw(url: string, opts: { method?: string; headers?: Record<string, stri
   });
 }
 
+function assertOnlyDashboardScript(html: string) {
+  const tag = '<script defer src="/assets/dashboard.js"></script>';
+  assert.ok(html.includes(tag));
+  assert.doesNotMatch(html.replace(tag, ''), /<script|<img/i);
+}
+
 const reportHref = (html: string) => /href="(\/reports\/PC-[^"]+)"/.exec(html)?.[1];
 const tokenOf = (html: string) => /name="csrf" value="([0-9a-f]+)"/.exec(html)?.[1] ?? '';
 
@@ -82,7 +88,7 @@ describe('dashboard', () => {
     assert.equal(res.status, 200);
     assert.match(String(res.headers['content-type']), /^text\/html; charset=utf-8/);
     assert.ok(res.body.indexOf('Click result gave no hint') < res.body.indexOf('&lt;script&gt;alert(&quot;s&quot;)'));
-    assert.ok(!res.body.includes('<script'));
+    assertOnlyDashboardScript(res.body);
     assert.ok(!res.body.includes('<img'));
     assert.ok(res.body.includes('&lt;img src=x onerror=alert(1)&gt;'));
     assert.ok(res.body.includes('synthetic test data'));
@@ -102,6 +108,13 @@ describe('dashboard', () => {
   });
 
   it('serves the stylesheet, favicons, and answers HEAD without a body', async () => {
+    const script = await raw(`${base}/assets/dashboard.js`);
+    assert.equal(script.status, 200);
+    assert.match(String(script.headers['content-type']), /^text\/javascript/);
+    assert.match(String(script.headers['content-security-policy']), /script-src 'self'; connect-src 'self';/);
+    assert.equal((await raw(`${base}/assets/dashboard.js`, { method: 'POST' })).status, 405);
+    assert.equal((await raw(`${base}/assets/dashboard.js`, { headers: { host: 'evil.example' } })).status, 403);
+
     const css = await raw(`${base}/assets/dashboard.css`);
     assert.equal(css.status, 200);
     assert.match(String(css.headers['content-type']), /^text\/css/);
@@ -135,13 +148,42 @@ describe('dashboard', () => {
     assert.equal(head.body, '');
   });
 
+  it('skips unchanged renders and detects both local and external commits', async () => {
+    const data = join(scratch, 'revision');
+    const local = openStore(data);
+    const external = openStore(data);
+    const server = await startDashboard({ store: local, port: 0 });
+    try {
+      const first = await raw(server.url);
+      const poll = (res: Res) => {
+        const revision = res.headers['papercuts-revision'];
+        assert.equal(typeof revision, 'string');
+        return raw(server.url, { headers: { 'Papercuts-Revision': String(revision) } });
+      };
+      assert.equal((await poll(first)).status, 204);
+      const { id } = external.create({ tool: 'Search', kind: 'failure', summary: 'New item' });
+      const added = await poll(first);
+      assert.match(added.body, /New item/);
+      assert.equal((await poll(added)).status, 204);
+      local.setStatus(id, 'reviewing');
+      const changed = await poll(added);
+      assert.match(changed.body, /data-status="reviewing"/);
+      assert.equal((await poll(changed)).status, 204);
+      assert.doesNotMatch((await raw(server.url + 'reports/' + id + '?saved=new')).body, /Status changed/);
+    } finally {
+      await server.close();
+      external.close();
+      local.close();
+    }
+  });
+
   it('shows details escaped, neutralizing control and bidi characters', async () => {
     const list = await raw(`${base}/`);
     const href = list.body.match(/href="(\/reports\/PC-[^"]+)"[^>]*>&lt;script/)?.[1];
     assert.ok(href);
     const res = await raw(base + href);
     assert.equal(res.status, 200);
-    assert.ok(!res.body.includes('<script'));
+    assertOnlyDashboardScript(res.body);
     assert.ok(res.body.includes('&lt;/pre&gt;&lt;script&gt;alert(2)&lt;/script&gt;'));
     assert.ok(!/[‪-‮\u0001]/.test(res.body));
     assert.ok(res.body.includes('second line'));
@@ -284,7 +326,7 @@ describe('dashboard', () => {
     assert.equal((await post(path, { csrf: token, note })).status, 303);
     store.resolve(ids.xss, { completion_comment: comment, cause: note, resolution: 'A & B', prevention: '<img src=x>' });
     const page = await raw(`${base}/reports/${ids.xss}`);
-    assert.doesNotMatch(page.body, /<script|<img/);
+    assertOnlyDashboardScript(page.body);
     assert.doesNotMatch(page.body, /[\u202A-\u202E\u2066-\u2069\u0001]/);
     assert.match(page.body, /value="&quot;&gt;&lt;script&gt;bad&lt;\/script&gt;"/);
     assert.ok(page.body.includes('Fixed &lt;script&gt;alert(3)&lt;/script&gt;&lt;img src=x onerror=alert(4)&gt;\uFFFDspoof\uFFFDend'));
@@ -407,7 +449,7 @@ describe('dashboard', () => {
     try {
       const page = await raw(`${xssDash.url}reports/${rep.id}`);
       assert.equal(page.status, 200);
-      assert.doesNotMatch(page.body, /<script|<img/);
+      assertOnlyDashboardScript(page.body);
       assert.doesNotMatch(page.body, /[\u202A-\u202E\u2066-\u2069\u0007\u007F]/);
       assert.ok(page.body.includes('AI completion comment (no changes)'));
       assert.ok(page.body.includes('&lt;script&gt;xss()&lt;/script&gt;&lt;img src=x onerror=1&gt;\uFFFDbidi\uFFFD\uFFFDctrl\uFFFD\uFFFDok'));
