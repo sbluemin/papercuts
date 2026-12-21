@@ -4,7 +4,7 @@
 //   GET  /                      list (?status=…, ?kind=…, ?page=N)
 //   GET  /reports/<id>          detail + manual status change
 //   POST /reports/<id>/status   change status (same-origin form, CSRF token required)
-//   GET  /assets/dashboard.js   optional in-place updates and save feedback
+//   GET  /assets/dashboard.js   optional in-place updates, save feedback and report ID copying
 //   GET  /assets/dashboard.css  stylesheet; nothing is loaded from other origins
 //   GET  /favicon.svg           vector tab icon (and /favicon.ico fallback)
 //
@@ -265,6 +265,12 @@ ${field('Condition', impact.condition)}
 ${field('Evidence', impact.evidence)}</div>`;
 }
 
+// The live client turns a marked ID into a copy button; without JavaScript it stays plain, selectable text.
+function idMark(id: string, shown: string, tag: 'span' | 'dd'): string {
+  const copy = isReportId(id) ? ` data-copy-id="${esc(id)}" title="${esc(id)}"` : '';
+  return `<${tag} class="id"${copy}>${text(shown)}</${tag}>`;
+}
+
 function renderList(store: Store, view: ListView, dataLabel: string): string {
   const { status, kind, page } = view;
   const rows = store.list(PAGE_SIZE + 1, (page - 1) * PAGE_SIZE, status, kind);
@@ -284,7 +290,7 @@ function renderList(store: Store, view: ListView, dataLabel: string): string {
       const st: Status = isStatus(r.status) ? r.status : 'new';
       const summary = text(r.summary);
       const head = isReportId(r.id) ? `<a href="/reports/${esc(encodeURIComponent(r.id))}${query}">${summary}</a>` : summary;
-      return `<li class="report stitched" data-status="${st}"><h2 class="summary">${head}</h2><p class="state badge" data-status="${st}">${esc(statusLabel[st])}</p><p class="meta">${kindMark(r.kind)}<span class="tool">${text(r.tool)}</span>${when(r.created_at)}</p><span class="id">${text(r.id.slice(0, 11))}</span></li>`;
+      return `<li class="report stitched" data-status="${st}"><h2 class="summary">${head}</h2><p class="state badge" data-status="${st}">${esc(statusLabel[st])}</p><p class="meta">${kindMark(r.kind)}<span class="tool">${text(r.tool)}</span>${when(r.created_at)}</p>${idMark(r.id, r.id.slice(0, 11), 'span')}</li>`;
     }).join('')}</ol>`;
   }
   const pageHref = (n: number) => '/' + esc(listQuery({ ...view, page: n }));
@@ -354,7 +360,7 @@ ${details}
 ${record}
 <footer class="detail-foot" aria-labelledby="facts-h">
 <h2 id="facts-h" class="sr-only">About this report</h2>
-<dl class="facts"><div class="fact"><dt>Updated</dt><dd>${when(r.updated_at)}</dd></div><div class="fact"><dt>Report ID</dt><dd class="id">${text(r.id)}</dd></div></dl>
+<dl class="facts"><div class="fact"><dt>Updated</dt><dd>${when(r.updated_at)}</dd></div><div class="fact"><dt>Report ID</dt>${idMark(r.id, r.id, 'dd')}</div></dl>
 </footer>
 </article>`;
   return shell(`${clean(r.summary).slice(0, 80)} (Papercuts)`, body, dataLabel);
@@ -414,6 +420,13 @@ code{background:var(--surface);padding:.1em .35em;border-radius:4px}
 .reports{list-style:none;margin:0;padding:0}
 .report{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:baseline;gap:.3rem 1.25rem;padding:1.1rem 0}
 .report .id{justify-self:end;font-size:.75rem;color:var(--muted)}
+button.copy-id{display:inline;user-select:text;-webkit-user-select:text;min-height:0;gap:0;font:inherit;font-weight:inherit;color:inherit;background:none;border:0;margin:-.3rem -.35rem;padding:.3rem .35rem;border-radius:4px;cursor:pointer;text-align:inherit;overflow-wrap:anywhere;text-decoration:underline dotted transparent;text-underline-offset:.2em;transition:color .12s ease,text-decoration-color .12s ease}
+button.copy-id:hover:not(:disabled){background:none;border:0;color:var(--ink);text-decoration-color:currentColor}
+button.copy-id:active:not(:disabled){background:var(--surface)}
+#copy-toast{position:absolute;left:0;top:0;z-index:10;box-sizing:border-box;width:max-content;max-width:min(24rem,calc(100vw - 1rem));padding:.5rem .8rem;border-radius:6px;background:var(--ink);color:var(--bg);font-size:.84rem;line-height:1.45;overflow-wrap:anywhere;box-shadow:0 4px 16px rgb(0 0 0/.18);opacity:0;visibility:hidden;pointer-events:none;transition:opacity .15s ease,visibility .15s}
+#copy-toast[data-state]{opacity:1;visibility:visible}
+#copy-toast[data-state=error]{background:var(--regressed);color:var(--bg)}
+#copy-toast .id{display:block;font-size:.92em}
 .summary{font-size:1.05rem;font-weight:500;line-height:1.42;letter-spacing:-.012em;overflow-wrap:anywhere}
 .summary a{display:block;padding:.5rem 0 .2rem;margin:-.5rem 0 -.2rem;text-decoration:none}
 .summary a:hover{text-decoration:underline}
