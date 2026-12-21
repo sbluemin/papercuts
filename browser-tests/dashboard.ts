@@ -513,7 +513,10 @@ function seedImpactStates(store: ReturnType<typeof openStore>, dir: string) {
     { metric: 'tokens', before: 48000, after: 51000, unit: 'tokens/task' },
     { metric: 'retries', before: 2, after: 2, unit: 'retries/task' },
   ));
-  const equal = fix('Equal tool calls', measured({ metric: 'tool_calls', before: 4, after: 4, unit: 'calls/run' }));
+  const equal = fix('Equal tool calls', measured(
+    { metric: 'tool_calls', before: 4, after: 4, unit: 'calls/run' },
+    { metric: 'tokens', before: 12000, after: 7500, unit: 'tokens/run' },
+  ));
   const increased = fix('More tool calls', measured({ metric: 'tool_calls', before: 2, after: 5, unit: 'calls/run' }));
   const notMeasured = fix('Hard to reproduce flake', { status: 'not_measured', reason: 'The flake did not reproduce often enough to compare runs.' });
   const legacy = store.create({ tool: 'Bash tool', kind: 'other', summary: 'Legacy fix' });
@@ -549,20 +552,28 @@ test('375px light and dark views show the tool-call summary and every impact sta
       try {
         await page.goto(dashboard.url);
         const summary = page.locator('.impact-summary');
-        assert.equal(await summary.locator('h2').innerText(), 'Tool-call reduction');
+        assert.equal(await summary.locator('h2').innerText(), 'Impact summary');
+        assert.deepEqual(await summary.locator('.impact-group h3').allInnerTexts(), ['Tool-call reduction', 'Token reduction']);
         assert.equal(await summary.locator('.impact-scope').innerText(), 'All resolved reports');
-        assert.deepEqual(await lines('.tc-row'), [
+        assert.deepEqual(await lines('.impact-group[data-metric=tool_calls] .tc-row'), [
           '13 calls/task saved Reduced 19 → 6 (−68.4%) 2 fixes',
           '+3 calls/run more Increased 6 → 9 (+50%) 2 fixes Mixed: 1 unchanged · 1 increased',
         ]);
-        assert.match(await summary.locator('.coverage').innerText(), /Measured tool calls: 4 of 7 resolved reports\s+Other metrics only 1\s+Not measured 1\s+Not recorded 1/);
+        assert.deepEqual(await lines('.impact-group[data-metric=tokens] .tc-row'), [
+          '+3,000 tokens/task more Increased 48,000 → 51,000 (+6.3%) 1 fix',
+          '4,500 tokens/run saved Reduced 12,000 → 7,500 (−37.5%) 1 fix',
+        ]);
+        assert.match(await summary.locator('.coverage').innerText(), /Measured tool calls: 4 of 7 resolved reports\s+Measured tokens: 2 of 7 resolved reports\s+Other metrics only 1\s+Not measured 1\s+Not recorded 1/);
         assert.match(await summary.locator('.impact-fine').innerText(), /^Assuming one run of each measured scenario \(not cumulative usage\)\./);
         assert.equal(await page.locator('.report .impact, .report .completion-comment, .report dd').count(), 0);
         assert.equal(await width(), 375);
 
         await page.goto(`${dashboard.url}?kind=failure&status=new`);
         assert.equal(await page.locator('.impact-scope').innerText(), 'Resolved failure reports · not affected by the status filter');
-        assert.equal(await page.locator('.tc-empty').innerText(), 'No comparable tool-call measurements yet');
+        assert.deepEqual(await lines('.tc-empty'), [
+          'Not measured No comparable tool-call measurements yet',
+          'Not measured No comparable token measurements yet',
+        ]);
         assert.equal(await page.locator('.impact-summary').getByText(/saved/).count(), 0);
         assert.equal(await width(), 375);
 
@@ -583,9 +594,12 @@ test('375px light and dark views show the tool-call summary and every impact sta
         ]);
         assert.equal(await width(), 375);
 
-        for (const [report, line] of [[r.equal, '4 → 4 calls/run No change'], [r.increased, '2 → 5 calls/run +3 calls/run (+150%) Regressed']] as const) {
+        for (const [report, expectedLines] of [
+          [r.equal, ['4 → 4 calls/run No change', '12,000 → 7,500 tokens/run −4,500 tokens/run (−37.5%) Improved']],
+          [r.increased, ['2 → 5 calls/run +3 calls/run (+150%) Regressed']],
+        ] as const) {
           await page.goto(`${dashboard.url}reports/${report.id}`);
-          assert.deepEqual(await lines('.impact .metric-values'), [line]);
+          assert.deepEqual(await lines('.impact .metric-values'), [...expectedLines]);
           assert.equal(await width(), 375);
         }
 
@@ -626,26 +640,37 @@ test('live list summary and detail impact follow a separate MCP process without 
   const scoped = await open('?kind=inefficiency&status=new');
   const detail = await open('reports/' + id, 375);
   await list.getByText('No comparable tool-call measurements yet').waitFor();
+  await list.getByText('No comparable token measurements yet').waitFor();
   assert.equal(await detail.locator('.impact').count(), 0);
-  const fix = (before: number, after: number, cause: string) => callMcp(dir, 'update_papercut', {
+  const fix = (before: number, after: number, cause: string, tokBefore?: number, tokAfter?: number) => callMcp(dir, 'update_papercut', {
     id, status: 'resolved', completion_comment: `Cut tool calls (${cause}).`, cause, resolution: 'Batched lookups', prevention: 'Tool-call budget test',
-    impact: { status: 'measured', condition: 'Same search task and model', evidence: 'Counted calls in replayed transcripts', metrics: [{ metric: 'tool_calls', before, after, unit: 'calls/task' }] },
+    impact: {
+      status: 'measured', condition: 'Same search task and model', evidence: 'Counted calls in replayed transcripts',
+      metrics: [
+        { metric: 'tool_calls', before, after, unit: 'calls/task' },
+        ...(tokBefore !== undefined && tokAfter !== undefined ? [{ metric: 'tokens', before: tokBefore, after: tokAfter, unit: 'tokens/run' }] : []),
+      ],
+    },
   });
 
-  fix(9, 3, 'Sequential lookups');
-  await list.locator('.tc-row[data-direction=reduced]').waitFor();
-  assert.equal(await list.locator('.tc-row').innerText().then(s => s.replace(/\s+/g, ' ')), '6 calls/task saved Reduced 9 → 3 (−66.7%) 1 fix');
+  fix(9, 3, 'Sequential lookups', 10000, 6000);
+  await list.locator('.tc-row[data-metric=tool_calls][data-direction=reduced]').waitFor();
+  assert.equal(await list.locator('.tc-row[data-metric=tool_calls]').innerText().then(s => s.replace(/\s+/g, ' ')), '6 calls/task saved Reduced 9 → 3 (−66.7%) 1 fix');
+  assert.equal(await list.locator('.tc-row[data-metric=tokens]').innerText().then(s => s.replace(/\s+/g, ' ')), '4,000 tokens/run saved Reduced 10,000 → 6,000 (−40%) 1 fix');
   await scoped.locator('.impact-scope').getByText('Resolved inefficiency reports · not affected by the status filter').waitFor();
-  await scoped.locator('.tc-row[data-direction=reduced]').waitFor();
+  await scoped.locator('.tc-row[data-metric=tokens][data-direction=reduced]').waitFor();
   await detail.locator('.impact[data-impact=measured] .metric-values').getByText('9 → 3 calls/task').waitFor();
   assert.equal(await detail.locator('.impact-title').innerText(), 'Quantitative impact');
 
-  // A new verified fix replaces the measurement in both views.
-  fix(4, 6, 'Second regression');
-  await list.locator('.tc-row[data-direction=increased]').waitFor();
-  assert.match(await list.locator('.tc-row').innerText(), /\+2\s+calls\/task more/);
+  // A new verified fix replaces the measurement in both views, including token increases.
+  fix(4, 6, 'Second regression', 6000, 8400);
+  await list.locator('.tc-row[data-metric=tool_calls][data-direction=increased]').waitFor();
+  await list.locator('.tc-row[data-metric=tokens][data-direction=increased]').waitFor();
+  assert.match(await list.locator('.tc-row[data-metric=tool_calls]').innerText(), /\+2\s+calls\/task more/);
+  assert.match(await list.locator('.tc-row[data-metric=tokens]').innerText(), /\+2,400\s+tokens\/run more/);
   assert.equal(await list.locator('.impact-summary').getByText(/saved/).count(), 0);
-  await detail.locator('.metric[data-trend=regressed]').waitFor();
+  await detail.locator('.metric[data-trend=regressed]').nth(1).waitFor();
+  assert.equal(await detail.locator('.metric[data-trend=regressed]').count(), 2);
 
   // A no-change closure keeps the earlier impact, labeled as such.
   callMcp(dir, 'update_papercut', { id, status: 'resolved', completion_comment: 'Verified again; nothing to change.' });
@@ -655,6 +680,7 @@ test('live list summary and detail impact follow a separate MCP process without 
   // Reopening drops it from the summary but keeps the record on the detail page.
   callMcp(dir, 'update_papercut', { id, status: 'new' });
   await list.getByText('No comparable tool-call measurements yet').waitFor();
+  await list.getByText('No comparable token measurements yet').waitFor();
   await list.getByText('No reports resolved yet').waitFor();
   await detail.locator('.status-current[data-status=new]').waitFor();
   assert.equal(await detail.locator('.impact[data-impact=measured]').count(), 1);
@@ -662,6 +688,7 @@ test('live list summary and detail impact follow a separate MCP process without 
   callMcp(dir, 'update_papercut', { id: other.id, status: 'resolved', completion_comment: 'Could not measure.', cause: 'Race', resolution: 'Lock', prevention: 'Stress test',
     impact: { status: 'not_measured', reason: 'The race is too rare to compare.' } });
   await list.getByText(/Measured tool calls: 0 of 1 resolved report\b/).waitFor();
+  await list.getByText(/Measured tokens: 0 of 1 resolved report\b/).waitFor();
   await list.locator('.coverage').getByText('Not measured').waitFor();
   assert.equal(await list.evaluate(() => document.documentElement.scrollWidth), 375);
   assert.equal(await detail.evaluate(() => document.documentElement.scrollWidth), 375);
