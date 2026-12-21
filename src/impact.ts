@@ -15,6 +15,9 @@ export type ImpactMetricName = typeof impactMetrics[number];
 export const toolCallUnits = ['calls/task', 'calls/run'] as const;
 export type ToolCallUnit = typeof toolCallUnits[number];
 
+export const tokenUnits = ['tokens/task', 'tokens/run'] as const;
+export type TokenUnit = typeof tokenUnits[number];
+
 export const metricSpecs = {
   misclassification_rate: {
     category: 'accuracy',
@@ -122,10 +125,11 @@ export type ImpactInput = MeasuredImpactInput | NotMeasuredImpact;
 export type Impact = MeasuredImpact | NotMeasuredImpact;
 
 export type MetricTrend = 'improved' | 'unchanged' | 'regressed';
-export type ToolCallDirection = 'reduced' | 'unchanged' | 'increased';
+export type ReductionDirection = 'reduced' | 'unchanged' | 'increased';
+export type ToolCallDirection = ReductionDirection;
 
-export type ToolCallUnitSummary = {
-  unit: ToolCallUnit;
+export type UnitReductionSummary<Unit extends string = string> = {
+  unit: Unit;
   reportCount: number;
   measurementCount: number;
   beforeTotal: number;
@@ -133,20 +137,25 @@ export type ToolCallUnitSummary = {
   netDelta: number;
   savedTotal: number;
   percentChange: number | null;
-  direction: ToolCallDirection;
+  direction: ReductionDirection;
   reducedMeasurements: number;
   unchangedMeasurements: number;
   increasedMeasurements: number;
 };
 
+export type ToolCallUnitSummary = UnitReductionSummary<ToolCallUnit>;
+export type TokenUnitSummary = UnitReductionSummary<TokenUnit>;
+
 export type ImpactSummary = {
   resolvedTotal: number;
   measuredToolCalls: number;
+  measuredTokens: number;
   measuredOtherOnly: number;
   notMeasured: number;
   noChangeOnly: number;
   unrecorded: number;
   toolCallsByUnit: ToolCallUnitSummary[];
+  tokensByUnit: TokenUnitSummary[];
 };
 
 const isObject = (value: unknown): value is Record<string, unknown> =>
@@ -282,26 +291,95 @@ export function metricTrend(metric: Pick<ImpactMetric, 'metric' | 'before' | 'af
   return metric.after < metric.before ? 'improved' : 'regressed';
 }
 
+type UnitAcc = {
+  reportCount: number;
+  measurementCount: number;
+  beforeTotal: number;
+  afterTotal: number;
+  reducedMeasurements: number;
+  unchangedMeasurements: number;
+  increasedMeasurements: number;
+};
+
+function accumulateUnitMetrics<Unit extends string>(
+  byUnit: Map<Unit, UnitAcc>,
+  items: ReadonlyArray<ImpactMetric & { unit: Unit }>,
+): void {
+  const unitsInReport = new Set<Unit>();
+  for (const item of items) {
+    let acc = byUnit.get(item.unit);
+    if (!acc) {
+      acc = {
+        reportCount: 0,
+        measurementCount: 0,
+        beforeTotal: 0,
+        afterTotal: 0,
+        reducedMeasurements: 0,
+        unchangedMeasurements: 0,
+        increasedMeasurements: 0,
+      };
+      byUnit.set(item.unit, acc);
+    }
+    if (!unitsInReport.has(item.unit)) {
+      acc.reportCount += 1;
+      unitsInReport.add(item.unit);
+    }
+    acc.measurementCount += 1;
+    acc.beforeTotal = roundMetric(acc.beforeTotal + item.before);
+    acc.afterTotal = roundMetric(acc.afterTotal + item.after);
+    if (item.after < item.before) acc.reducedMeasurements += 1;
+    else if (item.after > item.before) acc.increasedMeasurements += 1;
+    else acc.unchangedMeasurements += 1;
+  }
+}
+
+function finalizeUnitSummaries<Unit extends string>(
+  units: readonly Unit[],
+  byUnit: Map<Unit, UnitAcc>,
+): UnitReductionSummary<Unit>[] {
+  const result: UnitReductionSummary<Unit>[] = [];
+  for (const unit of units) {
+    const acc = byUnit.get(unit);
+    if (!acc || acc.measurementCount === 0) continue;
+    const netDelta = roundMetric(acc.afterTotal - acc.beforeTotal, IMPACT_MAX_DECIMALS);
+    const savedTotal = roundMetric(acc.beforeTotal - acc.afterTotal, IMPACT_MAX_DECIMALS);
+    // Keep 12 significant digits for small changes and avoid Infinity for extreme ratios.
+    const rawPct = acc.beforeTotal > 0 ? (netDelta / acc.beforeTotal) * 100 : Number.NaN;
+    const percentChange = Number.isFinite(rawPct)
+      ? (rawPct === 0 ? 0 : Number(rawPct.toPrecision(12)))
+      : null;
+    const direction: ReductionDirection = netDelta < 0 ? 'reduced' : netDelta > 0 ? 'increased' : 'unchanged';
+    result.push({
+      unit,
+      reportCount: acc.reportCount,
+      measurementCount: acc.measurementCount,
+      beforeTotal: acc.beforeTotal,
+      afterTotal: acc.afterTotal,
+      netDelta,
+      savedTotal,
+      percentChange,
+      direction,
+      reducedMeasurements: acc.reducedMeasurements,
+      unchangedMeasurements: acc.unchangedMeasurements,
+      increasedMeasurements: acc.increasedMeasurements,
+    });
+  }
+  return result;
+}
+
 export function summarizeImpact(
   rows: ReadonlyArray<{ status: string; completion_outcome: string | null; impact: Impact | null }>,
 ): ImpactSummary {
   let resolvedTotal = 0;
   let measuredToolCalls = 0;
+  let measuredTokens = 0;
   let measuredOtherOnly = 0;
   let notMeasured = 0;
   let noChangeOnly = 0;
   let unrecorded = 0;
 
-  type Acc = {
-    reportCount: number;
-    measurementCount: number;
-    beforeTotal: number;
-    afterTotal: number;
-    reducedMeasurements: number;
-    unchangedMeasurements: number;
-    increasedMeasurements: number;
-  };
-  const byUnit = new Map<ToolCallUnit, Acc>();
+  const toolCallsMap = new Map<ToolCallUnit, UnitAcc>();
+  const tokensMap = new Map<TokenUnit, UnitAcc>();
 
   for (const row of rows) {
     if (row.status !== 'resolved') continue;
@@ -322,75 +400,35 @@ export function summarizeImpact(
       (item): item is ImpactMetric & { metric: 'tool_calls'; unit: ToolCallUnit } =>
         item.metric === 'tool_calls' && (toolCallUnits as readonly string[]).includes(item.unit),
     );
-    if (toolMetrics.length === 0) {
+    const tokenMetrics = row.impact.metrics.filter(
+      (item): item is ImpactMetric & { metric: 'tokens'; unit: TokenUnit } =>
+        item.metric === 'tokens' && (tokenUnits as readonly string[]).includes(item.unit),
+    );
+
+    if (toolMetrics.length === 0 && tokenMetrics.length === 0) {
       measuredOtherOnly += 1;
       continue;
     }
 
-    measuredToolCalls += 1;
-    const unitsInReport = new Set<ToolCallUnit>();
-    for (const item of toolMetrics) {
-      let acc = byUnit.get(item.unit);
-      if (!acc) {
-        acc = {
-          reportCount: 0,
-          measurementCount: 0,
-          beforeTotal: 0,
-          afterTotal: 0,
-          reducedMeasurements: 0,
-          unchangedMeasurements: 0,
-          increasedMeasurements: 0,
-        };
-        byUnit.set(item.unit, acc);
-      }
-      if (!unitsInReport.has(item.unit)) {
-        acc.reportCount += 1;
-        unitsInReport.add(item.unit);
-      }
-      acc.measurementCount += 1;
-      acc.beforeTotal = roundMetric(acc.beforeTotal + item.before);
-      acc.afterTotal = roundMetric(acc.afterTotal + item.after);
-      if (item.after < item.before) acc.reducedMeasurements += 1;
-      else if (item.after > item.before) acc.increasedMeasurements += 1;
-      else acc.unchangedMeasurements += 1;
+    if (toolMetrics.length > 0) {
+      measuredToolCalls += 1;
+      accumulateUnitMetrics(toolCallsMap, toolMetrics);
     }
-  }
-
-  const toolCallsByUnit: ToolCallUnitSummary[] = [];
-  for (const unit of toolCallUnits) {
-    const acc = byUnit.get(unit);
-    if (!acc || acc.measurementCount === 0) continue;
-    const netDelta = roundMetric(acc.afterTotal - acc.beforeTotal, IMPACT_MAX_DECIMALS);
-    const savedTotal = roundMetric(acc.beforeTotal - acc.afterTotal, IMPACT_MAX_DECIMALS);
-    // Keep 12 significant digits for small changes and avoid Infinity for extreme ratios.
-    const rawPct = acc.beforeTotal > 0 ? (netDelta / acc.beforeTotal) * 100 : Number.NaN;
-    const percentChange = Number.isFinite(rawPct)
-      ? (rawPct === 0 ? 0 : Number(rawPct.toPrecision(12)))
-      : null;
-    const direction: ToolCallDirection = netDelta < 0 ? 'reduced' : netDelta > 0 ? 'increased' : 'unchanged';
-    toolCallsByUnit.push({
-      unit,
-      reportCount: acc.reportCount,
-      measurementCount: acc.measurementCount,
-      beforeTotal: acc.beforeTotal,
-      afterTotal: acc.afterTotal,
-      netDelta,
-      savedTotal,
-      percentChange,
-      direction,
-      reducedMeasurements: acc.reducedMeasurements,
-      unchangedMeasurements: acc.unchangedMeasurements,
-      increasedMeasurements: acc.increasedMeasurements,
-    });
+    if (tokenMetrics.length > 0) {
+      measuredTokens += 1;
+      accumulateUnitMetrics(tokensMap, tokenMetrics);
+    }
   }
 
   return {
     resolvedTotal,
     measuredToolCalls,
+    measuredTokens,
     measuredOtherOnly,
     notMeasured,
     noChangeOnly,
     unrecorded,
-    toolCallsByUnit,
+    toolCallsByUnit: finalizeUnitSummaries(toolCallUnits, toolCallsMap),
+    tokensByUnit: finalizeUnitSummaries(tokenUnits, tokensMap),
   };
 }

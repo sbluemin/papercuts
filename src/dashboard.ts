@@ -16,7 +16,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import type { AddressInfo } from 'node:net';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { IMPACT_MAX_DECIMALS, metricSpecs, metricTrend, roundMetric, type ImpactCategory, type ImpactMetric, type ImpactSummary, type MetricTrend, type ToolCallUnitSummary } from './impact.ts';
+import { IMPACT_MAX_DECIMALS, metricSpecs, metricTrend, roundMetric, type ImpactCategory, type ImpactMetric, type ImpactSummary, type MetricTrend, type UnitReductionSummary } from './impact.ts';
 import { isKind, isReportId, isStatus, kinds, openStore, statuses, type Kind, type Report, type Status, type Store } from './store.ts';
 
 export const DEFAULT_PORT = 4317;
@@ -152,7 +152,7 @@ const signed = (value: number, format: (n: number) => string = num) =>
   value < 0 ? MINUS + format(-value) : value > 0 ? '+' + format(value) : format(0);
 const plural = (n: number, one: string, many: string) => `${n.toLocaleString('en-US')} ${n === 1 ? one : many}`;
 
-function toolCallRow(u: ToolCallUnitSummary): string {
+function reductionRow(metric: 'tool_calls' | 'tokens', u: UnitReductionSummary): string {
   const unit = esc(u.unit);
   // Derived from the exact totals so a tiny non-zero change cannot round to 0% or overflow.
   const rawPct = u.beforeTotal > 0 ? (u.netDelta / u.beforeTotal) * 100 : Number.NaN;
@@ -169,28 +169,46 @@ function toolCallRow(u: ToolCallUnitSummary): string {
   const parts = ([[u.reducedMeasurements, 'reduced'], [u.unchangedMeasurements, 'unchanged'], [u.increasedMeasurements, 'increased']] as const)
     .filter(([n]) => n > 0);
   const mixed = parts.length > 1 ? `<p class="tc-mix">Mixed: ${parts.map(([n, label]) => `${n} ${label}`).join(' · ')}</p>` : '';
-  return `<li class="tc-row" data-direction="${u.direction}" data-unit="${unit}"><p class="tc-figure">${figure}<span class="trend" data-direction="${u.direction}">${badge}</span></p>
+  return `<li class="tc-row" data-metric="${metric}" data-direction="${u.direction}" data-unit="${unit}"><p class="tc-figure">${figure}<span class="trend" data-direction="${u.direction}">${badge}</span></p>
 <p class="tc-detail"><span class="tc-range">${num(u.beforeTotal)} → ${num(u.afterTotal)}${change}</span><span class="tc-count">${scope}</span></p>${mixed}</li>`;
+}
+
+function impactGroup(
+  metric: 'tool_calls' | 'tokens',
+  title: string,
+  emptyNote: string,
+  units: ReadonlyArray<UnitReductionSummary>,
+): string {
+  const state = units.length ? 'measured' : 'none';
+  const body = units.length === 0
+    ? `<p class="tc-empty"><span class="tc-unmeasured">Not measured</span> <span class="tc-empty-note">${emptyNote}</span></p>`
+    : `<ul class="tc-units">${units.map(u => reductionRow(metric, u)).join('')}</ul>`;
+  return `<div class="impact-group" data-metric="${metric}" data-state="${state}"><h3>${title}</h3>${body}</div>`;
 }
 
 function impactSummary(summary: ImpactSummary, kind: Kind | undefined, status: Status | undefined): string {
   const scope = kind ? `Resolved ${kindLabel[kind].toLowerCase()} reports` : 'All resolved reports';
   const statusNote = status && status !== 'resolved' ? ' · not affected by the status filter' : '';
-  const body = summary.toolCallsByUnit.length === 0
-    ? `<p class="tc-empty">No comparable tool-call measurements yet</p>`
-    : `<ul class="tc-units">${summary.toolCallsByUnit.map(toolCallRow).join('')}</ul>`;
+  const hasMeasured = summary.toolCallsByUnit.length > 0 || summary.tokensByUnit.length > 0;
+  const groups = [
+    impactGroup('tool_calls', 'Tool-call reduction', 'No comparable tool-call measurements yet', summary.toolCallsByUnit),
+    impactGroup('tokens', 'Token reduction', 'No comparable token measurements yet', summary.tokensByUnit),
+  ].join('\n');
   const coverage = summary.resolvedTotal === 0
     ? `<li>No ${kind ? kindLabel[kind].toLowerCase() + ' ' : ''}reports resolved yet</li>`
     : [
       `<li class="coverage-main">Measured tool calls: <strong>${summary.measuredToolCalls}</strong> of ${plural(summary.resolvedTotal, 'resolved report', 'resolved reports')}</li>`,
+      `<li class="coverage-main">Measured tokens: <strong>${summary.measuredTokens}</strong> of ${plural(summary.resolvedTotal, 'resolved report', 'resolved reports')}</li>`,
       ...([[summary.measuredOtherOnly, 'Other metrics only'], [summary.notMeasured, 'Not measured'], [summary.noChangeOnly, 'Closed without changes'], [summary.unrecorded, 'Not recorded']] as const)
         .filter(([n]) => n > 0).map(([n, label]) => `<li>${label} <strong>${n}</strong></li>`),
     ].join('');
-  return `<section class="impact-summary" aria-labelledby="impact-summary-h" data-state="${summary.toolCallsByUnit.length ? 'measured' : 'none'}">
-<header class="impact-summary-head"><h2 id="impact-summary-h">Tool-call reduction</h2><p class="impact-scope">${scope}${statusNote}</p></header>
-${body}
+  return `<section class="impact-summary" aria-labelledby="impact-summary-h" data-state="${hasMeasured ? 'measured' : 'none'}">
+<header class="impact-summary-head"><h2 id="impact-summary-h">Impact summary</h2><p class="impact-scope">${scope}${statusNote}</p></header>
+<div class="impact-groups">
+${groups}
+</div>
 <ul class="coverage">${coverage}</ul>
-<p class="impact-fine">Assuming one run of each measured scenario (not cumulative usage). Adds up only same-condition before → after tool-call measurements on resolved reports, kept separate per unit.</p>
+<p class="impact-fine">Assuming one run of each measured scenario (not cumulative usage). Adds up only same-condition before → after tool-call and token measurements on resolved reports, kept separate per unit.</p>
 </section>`;
 }
 
@@ -460,7 +478,11 @@ button:disabled:not(.status-current){opacity:.6;cursor:wait}
 .impact-summary-head{display:flex;flex-wrap:wrap;align-items:baseline;justify-content:space-between;gap:.1rem 1rem}
 .impact-summary h2{font-size:.95rem;letter-spacing:-.005em}
 .impact-scope{margin:0;font-size:.8rem;color:var(--muted)}
-.tc-units{list-style:none;margin:.7rem 0 0;padding:0;display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,15rem),1fr));gap:.75rem 1.5rem}
+.impact-groups{margin-top:.7rem;display:grid;gap:.75rem}
+.impact-group{min-width:0}
+.impact-group+.impact-group{padding-top:.75rem;border-top:1px solid var(--hairline)}
+.impact-group h3{margin:0;font-size:.82rem;font-weight:600;color:var(--muted)}
+.tc-units{list-style:none;margin:.4rem 0 0;padding:0;display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,15rem),1fr));gap:.75rem 1.5rem}
 .tc-row{min-width:0}
 .tc-figure{margin:0;display:flex;flex-wrap:wrap;align-items:baseline;gap:.15rem .5rem}
 .tc-value{font-size:1.65rem;line-height:1.15;font-weight:650;letter-spacing:-.03em;font-variant-numeric:tabular-nums}
@@ -470,7 +492,9 @@ button:disabled:not(.status-current){opacity:.6;cursor:wait}
 .tc-detail{margin:.15rem 0 0;display:flex;flex-wrap:wrap;gap:0 .9rem;font-size:.84rem;color:var(--muted);font-variant-numeric:tabular-nums}
 .tc-range{color:var(--ink)}
 .tc-mix{margin:.1rem 0 0;font-size:.8rem;color:var(--muted)}
-.tc-empty{margin:.6rem 0 0;font-size:1.02rem;font-weight:600}
+.tc-empty{margin:.35rem 0 0;display:flex;flex-wrap:wrap;align-items:baseline;gap:.2rem .6rem}
+.tc-unmeasured{font-size:1rem;font-weight:600;color:var(--ink)}
+.tc-empty-note{font-size:.84rem;font-weight:400;color:var(--muted)}
 .coverage{list-style:none;margin:.75rem 0 0;padding:.65rem 0 0;border-top:1px solid var(--hairline-strong);display:flex;flex-wrap:wrap;gap:.15rem 1.1rem;font-size:.82rem;color:var(--muted);font-variant-numeric:tabular-nums}
 .coverage strong{color:var(--ink);font-weight:600}
 .coverage-main{color:var(--ink)}

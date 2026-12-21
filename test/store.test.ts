@@ -4,12 +4,16 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test, type TestContext } from 'node:test';
-import type { ImpactMetricInput, ToolCallUnit } from '../src/impact.ts';
+import type { ImpactMetricInput, TokenUnit, ToolCallUnit } from '../src/impact.ts';
 import { summarizeImpact, validateImpact } from '../src/impact.ts';
 import { isReportId, openStore } from '../src/store.ts';
 
 function calls(before: number, after: number, unit: ToolCallUnit = 'calls/task'): ImpactMetricInput {
   return { category: 'efficiency', metric: 'tool_calls', before, after, unit };
+}
+
+function tokens(before: number, after: number, unit: TokenUnit = 'tokens/run'): ImpactMetricInput {
+  return { category: 'cost', metric: 'tokens', before, after, unit };
 }
 
 function measured(...metrics: ImpactMetricInput[]) {
@@ -119,6 +123,7 @@ for (const [version, extra] of [[1], [2], [3], [3, 'comment'], [3, '0.7']] as co
       }
       equal(upgraded.impactSummary().unrecorded, 1);
       deepEqual(upgraded.impactSummary().toolCallsByUnit, []);
+      deepEqual(upgraded.impactSummary().tokensByUnit, []);
       throws(() => db.exec("UPDATE reports SET completion_outcome = 'unknown'"), /CHECK constraint failed/);
       equal(upgraded.list(1, 0, 'reviewing')[0].id, 'one');
       equal(upgraded.setHumanNote('one', '한 줄 의견'), true);
@@ -309,8 +314,8 @@ void test('legacy, unmeasured, scoped accuracy and no-change reports contribute 
   store.resolve(store.create(fixture).id, { ...fix, impact: notMeasured });
   store.resolve(store.create(fixture).id, { completion_comment: 'Already working' });
   deepEqual(store.impactSummary(), {
-    resolvedTotal: 4, measuredToolCalls: 0, measuredOtherOnly: 1, notMeasured: 1,
-    noChangeOnly: 1, unrecorded: 1, toolCallsByUnit: [],
+    resolvedTotal: 4, measuredToolCalls: 0, measuredTokens: 0, measuredOtherOnly: 1, notMeasured: 1,
+    noChangeOnly: 1, unrecorded: 1, toolCallsByUnit: [], tokensByUnit: [],
   });
 });
 
@@ -329,13 +334,14 @@ for (const [before, after, direction, percentChange] of [
     t.after(() => store.close());
     store.resolve(store.create(fixture).id, { ...fix, impact: measured(calls(before, after)) });
     deepEqual(store.impactSummary(), {
-      resolvedTotal: 1, measuredToolCalls: 1, measuredOtherOnly: 0, notMeasured: 0, noChangeOnly: 0, unrecorded: 0,
+      resolvedTotal: 1, measuredToolCalls: 1, measuredTokens: 0, measuredOtherOnly: 0, notMeasured: 0, noChangeOnly: 0, unrecorded: 0,
       toolCallsByUnit: [{
         unit: 'calls/task', reportCount: 1, measurementCount: 1,
         beforeTotal: before, afterTotal: after, netDelta: after - before, savedTotal: before - after,
         direction, percentChange, reducedMeasurements: Number(after < before),
         unchangedMeasurements: Number(after === before), increasedMeasurements: Number(after > before),
       }],
+      tokensByUnit: [],
     });
   });
 }
@@ -429,4 +435,94 @@ void test('fractional precision keeps valid 4-decimal deltas exact, rejects >4 d
     },
   }]);
   equal(overflow.toolCallsByUnit[0].percentChange, null);
+});
+
+void test('token summaries keep units separate, exclude context_size tokens, and report increases honestly', t => {
+  const store = openStore(temporaryDir(t));
+  t.after(() => store.close());
+
+  // Hand-off regression: output tokens increased while tool calls dropped.
+  store.resolve(store.create({ ...fixture, kind: 'confusing' }).id, {
+    ...fix,
+    impact: measured(calls(2, 1, 'calls/run'), tokens(2267.33, 3182.67, 'tokens/run')),
+  });
+  // Plan error feedback: output tokens dropped while tool calls stayed equal.
+  store.resolve(store.create({ ...fixture, kind: 'inefficiency' }).id, {
+    ...fix,
+    impact: measured(tokens(11245.67, 6279.33, 'tokens/run'), calls(2, 2, 'calls/run')),
+  });
+  // Tokens only (plus context_size bytes): counted in measuredTokens, not measuredOtherOnly.
+  store.resolve(store.create({ ...fixture, kind: 'confusing' }).id, {
+    ...fix,
+    impact: measured(
+      { category: 'cost', metric: 'context_size', before: 3716, after: 3452, unit: 'bytes' },
+      tokens(16619, 16173, 'tokens/run'),
+    ),
+  });
+  // Separate tokens/task unit with two scopes on one report.
+  store.resolve(store.create({ ...fixture, kind: 'inefficiency' }).id, {
+    ...fix,
+    impact: measured(
+      { ...tokens(5000, 3500, 'tokens/task'), scope: 'planning' },
+      { ...tokens(1000, 1500, 'tokens/task'), scope: 'verification' },
+    ),
+  });
+  // context_size measured in 'tokens' must never mix into tokensByUnit.
+  store.resolve(store.create({ ...fixture, kind: 'other' }).id, {
+    ...fix,
+    impact: measured({ category: 'cost', metric: 'context_size', before: 10000, after: 4000, unit: 'tokens' }),
+  });
+  // Zero-baseline tokens increase on missing kind.
+  const zeroBaseline = store.create({ ...fixture, kind: 'missing' });
+  store.resolve(zeroBaseline.id, { ...fix, impact: measured(tokens(0, 500, 'tokens/task')) });
+  // Not measured report must never contribute 0.
+  store.resolve(store.create({ ...fixture, kind: 'failure' }).id, { ...fix, impact: notMeasured });
+
+  const all = store.impactSummary();
+  equal(all.resolvedTotal, 7);
+  equal(all.measuredToolCalls, 2);
+  equal(all.measuredTokens, 5);
+  equal(all.measuredOtherOnly, 1);
+  equal(all.notMeasured, 1);
+  deepEqual(all.tokensByUnit, [
+    {
+      unit: 'tokens/task', reportCount: 2, measurementCount: 3,
+      beforeTotal: 6000, afterTotal: 5500, netDelta: -500, savedTotal: 500,
+      direction: 'reduced', percentChange: -8.33333333333,
+      reducedMeasurements: 1, unchangedMeasurements: 0, increasedMeasurements: 2,
+    },
+    {
+      unit: 'tokens/run', reportCount: 3, measurementCount: 3,
+      beforeTotal: 30132, afterTotal: 25635, netDelta: -4497, savedTotal: 4497,
+      direction: 'reduced', percentChange: -14.9243329351,
+      reducedMeasurements: 2, unchangedMeasurements: 0, increasedMeasurements: 1,
+    },
+  ]);
+
+  // Filtering to confusing reveals the honest net increase (+469.34 tokens/run).
+  const confusing = store.impactSummary('confusing');
+  equal(confusing.measuredTokens, 2);
+  equal(confusing.measuredToolCalls, 1);
+  deepEqual(confusing.tokensByUnit, [{
+    unit: 'tokens/run', reportCount: 2, measurementCount: 2,
+    beforeTotal: 18886.33, afterTotal: 19355.67, netDelta: 469.34, savedTotal: -469.34,
+    direction: 'increased', percentChange: 2.48507783143,
+    reducedMeasurements: 1, unchangedMeasurements: 0, increasedMeasurements: 1,
+  }]);
+
+  // Zero-baseline keeps percentChange null rather than Infinity/NaN.
+  const missing = store.impactSummary('missing');
+  equal(missing.tokensByUnit[0].direction, 'increased');
+  equal(missing.tokensByUnit[0].percentChange, null);
+
+  // context_size(tokens) alone produces empty tokensByUnit (unmeasured, not 0).
+  const other = store.impactSummary('other');
+  equal(other.measuredTokens, 0);
+  equal(other.measuredOtherOnly, 1);
+  deepEqual(other.tokensByUnit, []);
+
+  // Reopening excludes its token measurements until resolved again.
+  store.setStatus(zeroBaseline.id, 'reviewing');
+  equal(store.impactSummary('missing').resolvedTotal, 0);
+  deepEqual(store.impactSummary('missing').tokensByUnit, []);
 });

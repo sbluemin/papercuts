@@ -689,7 +689,7 @@ describe('quantitative impact', () => {
     const store = openStore(dir);
     const dash = await startDashboard({ store, port: 0, dataLabel: 'synthetic impact data' });
     open.push({ dash, store });
-    const fix = (summary: string, impact?: ImpactInput, kind: 'failure' | 'inefficiency' | 'other' = 'inefficiency') => {
+    const fix = (summary: string, impact?: ImpactInput, kind: 'failure' | 'inefficiency' | 'confusing' | 'missing' | 'other' = 'inefficiency') => {
       const r = store.create({ tool: 'Fixture', kind, summary });
       store.resolve(r.id, { completion_comment: `Fixed: ${summary}`, cause: `Cause of ${summary}`, resolution: `Fix for ${summary}`, prevention: `Guard for ${summary}`, ...(impact ? { impact } : {}) });
       return r;
@@ -710,22 +710,28 @@ describe('quantitative impact', () => {
   }
 
   const section = (html: string, cls: string) => new RegExp(`<section class="${cls}"[\\s\\S]*?</section>`).exec(html)?.[0] ?? '';
+  const groupHtml = (html: string, metric: 'tool_calls' | 'tokens') =>
+    new RegExp(`<div class="impact-group" data-metric="${metric}"[\\s\\S]*?</div>`).exec(section(html, 'impact-summary'))?.[0] ?? '';
   const plain = (html: string) => html.replace(/<[^>]+>/g, ' ').replace(/&gt;/g, '>').replace(/&lt;/g, '<').replace(/&amp;/g, '&').replace(/\s+/g, ' ').trim();
   const summaryText = async (html: Promise<string>) => plain(section(await html, 'impact-summary'));
+  const groupText = async (html: Promise<string>, metric: 'tool_calls' | 'tokens') => plain(groupHtml(await html, metric));
   const impactOf = (html: string) => /<div class="impact"[\s\S]*?<\/div>/.exec(section(html, 'resolution'))?.[0] ?? '';
   const SCOPE_NOTE = 'Assuming one run of each measured scenario (not cumulative usage).';
+  const tok = (before: number, after: number, unit: 'tokens/task' | 'tokens/run' = 'tokens/run', scope?: string): ImpactMetricInput =>
+    ({ metric: 'tokens', before, after, unit, ...(scope ? { scope } : {}) });
 
   it('omits the summary on an empty database and shows coverage without inventing "0 saved"', async () => {
     const empty = await fresh();
     const home = await empty.html();
     assert.match(home, /No reports yet/);
-    assert.doesNotMatch(home, /impact-summary|Tool-call reduction/);
+    assert.doesNotMatch(home, /impact-summary|Tool-call reduction|Token reduction/);
 
     const c = await fresh();
     c.store.create({ tool: 'Fixture', kind: 'other', summary: 'Still open' });
     let text = await summaryText(c.html());
-    assert.match(text, /Tool-call reduction All resolved reports/);
-    assert.match(text, /No comparable tool-call measurements yet/);
+    assert.match(text, /Impact summary All resolved reports/);
+    assert.match(text, /Tool-call reduction Not measured No comparable tool-call measurements yet/);
+    assert.match(text, /Token reduction Not measured No comparable token measurements yet/);
     assert.match(text, /No reports resolved yet/);
 
     c.fix('Accuracy only', measured({ metric: 'misclassification_rate', before: 6, after: 0, unit: 'ratio', denominator: 6 }));
@@ -734,14 +740,16 @@ describe('quantitative impact', () => {
     c.store.resolve(nc.id, { completion_comment: 'Already works as documented.' });
     c.legacy('Old fix');
     text = await summaryText(c.html());
-    assert.match(text, /No comparable tool-call measurements yet/);
+    assert.match(text, /Tool-call reduction Not measured No comparable tool-call measurements yet/);
+    assert.match(text, /Token reduction Not measured No comparable token measurements yet/);
     assert.match(text, /Measured tool calls: 0 of 4 resolved reports/);
+    assert.match(text, /Measured tokens: 0 of 4 resolved reports/);
     assert.match(text, /Other metrics only 1/);
     assert.match(text, /Not measured 1/);
     assert.match(text, /Closed without changes 1/);
     assert.match(text, /Not recorded 1/);
     assert.ok(text.includes(SCOPE_NOTE));
-    assert.doesNotMatch(text, /saved|\b0 calls|net change/);
+    assert.doesNotMatch(text, /saved|\b0 calls|\b0 tokens|net change/);
     assert.match(section(await c.html(), 'impact-summary'), /data-state="none"/);
   });
 
@@ -751,7 +759,9 @@ describe('quantitative impact', () => {
     reduced.fix('B', measured(tc(3, 1)));
     let text = await summaryText(reduced.html());
     assert.match(text, /6 calls\/task saved Reduced 8 → 2 \(−75%\) 2 fixes/);
+    assert.match(text, /Token reduction Not measured No comparable token measurements yet/);
     assert.match(text, /Measured tool calls: 2 of 2 resolved reports/);
+    assert.match(text, /Measured tokens: 0 of 2 resolved reports/);
     assert.ok(text.includes(SCOPE_NOTE));
     assert.doesNotMatch(text, /Mixed/);
 
@@ -761,7 +771,8 @@ describe('quantitative impact', () => {
     text = await summaryText(equal.html());
     assert.match(text, /0 calls\/task net change No net change 4 → 4 \(0%\) 1 fix/);
     assert.match(text, /Measured tool calls: 1 of 2 resolved reports/);
-    assert.doesNotMatch(text, /saved|No comparable/);
+    assert.doesNotMatch(await groupText(equal.html(), 'tool_calls'), /saved|Not measured|No comparable/);
+    assert.match(await groupText(equal.html(), 'tokens'), /Token reduction Not measured No comparable token measurements yet/);
 
     const increased = await fresh();
     increased.fix('Worse', measured(tc(2, 5)));
@@ -789,6 +800,71 @@ describe('quantitative impact', () => {
     assert.doesNotMatch(text, /%\)|Infinity|NaN/);
   });
 
+  it('shows token reduction alongside tool-call reduction, separates units, reports increases honestly, and marks unmeasured metrics', async () => {
+    const c = await fresh();
+    // Mirror the 5 recent resolved reports (3 with tokens/run, 2 without tokens).
+    const handoff = c.fix('Hand-off limit hint', measured(tc(2, 1, 'calls/run'), tok(2267.33, 3182.67, 'tokens/run')), 'confusing');
+    c.fix('Plan length error', measured(tok(11245.67, 6279.33, 'tokens/run'), tc(2, 2, 'calls/run')), 'inefficiency');
+    c.fix('Direct search source', measured({ metric: 'context_size', before: 3716, after: 3452, unit: 'bytes' }, tok(16619, 16173, 'tokens/run')), 'confusing');
+    c.fix('Linked retrospective', measured(tc(2, 1, 'calls/task')), 'inefficiency');
+    c.fix('PNG capture format', measured(tc(12, 9, 'calls/task', 'file'), tc(11, 10, 'calls/task', 'inline')), 'missing');
+    // context_size in 'tokens' must not mix into Token reduction.
+    c.fix('Context shrink only', measured({ metric: 'context_size', before: 8000, after: 5000, unit: 'tokens' }), 'other');
+
+    let html = await c.html();
+    assert.match(groupHtml(html, 'tool_calls'), /data-state="measured"/);
+    assert.match(groupHtml(html, 'tokens'), /data-state="measured"/);
+    let text = plain(section(html, 'impact-summary'));
+    assert.match(text, /5 calls\/task saved Reduced 25 → 20 \(−20%\) 2 fixes · 3 measurements/);
+    assert.match(text, /1 calls\/run saved Reduced 4 → 3 \(−25%\) 2 fixes Mixed: 1 reduced · 1 unchanged/);
+    assert.match(text, /4,497 tokens\/run saved Reduced 30,132 → 25,635 \(−14\.9%\) 3 fixes Mixed: 2 reduced · 1 increased/);
+    assert.match(text, /Measured tool calls: 4 of 6 resolved reports/);
+    assert.match(text, /Measured tokens: 3 of 6 resolved reports/);
+    assert.match(text, /Other metrics only 1/);
+    assert.doesNotMatch(plain(groupHtml(html, 'tokens')), /8,000|5,000|3,000/);
+
+    // Under confusing filter, net tokens increased (+469.34 tokens/run) and must be shown honestly as Increased.
+    const confusingTokens = await groupText(c.html('?kind=confusing'), 'tokens');
+    assert.match(confusingTokens, /\+469\.34 tokens\/run more Increased 18,886\.33 → 19,355\.67 \(\+2\.5%\) 2 fixes Mixed: 1 reduced · 1 increased/);
+    assert.doesNotMatch(confusingTokens, /saved|Reduced/);
+
+    // Under missing filter, tool calls are measured while tokens are Not measured (never 0).
+    const missingHtml = await c.html('?kind=missing');
+    assert.match(plain(groupHtml(missingHtml, 'tool_calls')), /4 calls\/task saved Reduced 23 → 19/);
+    assert.match(plain(groupHtml(missingHtml, 'tokens')), /Token reduction Not measured No comparable token measurements yet/);
+    assert.doesNotMatch(plain(groupHtml(missingHtml, 'tokens')), /\b0\b|saved|net change/);
+
+    // Under other filter (context_size in tokens only), both groups stay Not measured.
+    const otherHtml = await c.html('?kind=other');
+    assert.match(section(otherHtml, 'impact-summary'), /data-state="none"/);
+    assert.match(plain(groupHtml(otherHtml, 'tokens')), /Token reduction Not measured No comparable token measurements yet/);
+
+    // Adding a tokens/task measurement renders a separate row and never mixes with tokens/run.
+    const perTask = c.fix('Per-task tokens', measured(tok(10000, 4000, 'tokens/task')), 'inefficiency');
+    html = await c.html();
+    const tokenGroup = groupHtml(html, 'tokens');
+    assert.equal(tokenGroup.match(/class="tc-row"/g)?.length, 2);
+    assert.ok(tokenGroup.indexOf('tokens/task') < tokenGroup.indexOf('tokens/run'));
+    assert.match(plain(tokenGroup), /6,000 tokens\/task saved Reduced 10,000 → 4,000 \(−60%\) 1 fix/);
+    assert.match(plain(tokenGroup), /4,497 tokens\/run saved Reduced 30,132 → 25,635 \(−14\.9%\) 3 fixes/);
+    assert.doesNotMatch(plain(tokenGroup), /40,132|29,635|10,497/);
+
+    // Reopening drops the reopened report's token measurement; zero-baseline omits percent cleanly.
+    c.store.setStatus(handoff.id, 'new');
+    c.store.setStatus(perTask.id, 'reviewing');
+    const reopenedTokens = await groupText(c.html(), 'tokens');
+    assert.doesNotMatch(reopenedTokens, /tokens\/task/);
+    assert.match(reopenedTokens, /5,412\.34 tokens\/run saved Reduced 27,864\.67 → 22,452\.33 \(−19\.4%\) 2 fixes/);
+    assert.doesNotMatch(reopenedTokens, /Mixed/);
+
+    const zero = await fresh();
+    zero.fix('Zero-baseline tokens', measured(tok(0, 750, 'tokens/task')));
+    const zeroText = await groupText(zero.html(), 'tokens');
+    assert.match(zeroText, /\+750 tokens\/task more Increased 0 → 750 1 fix/);
+    assert.doesNotMatch(zeroText, /%\)|Infinity|NaN/);
+    assert.match(await groupText(zero.html(), 'tool_calls'), /Tool-call reduction Not measured No comparable tool-call measurements yet/);
+  });
+
   it('never adds calls/task and calls/run together and drops reopened reports', async () => {
     const c = await fresh();
     c.fix('Per task', measured(tc(10, 4)));
@@ -814,10 +890,10 @@ describe('quantitative impact', () => {
     c.fix('Failure fix', measured(tc(9, 3)), 'failure');
     c.fix('Other fix', measured(tc(4, 2)), 'other');
     c.store.create({ tool: 'Fixture', kind: 'failure', summary: 'Open failure' });
-    assert.match(await summaryText(c.html()), /All resolved reports 8 calls\/task saved/);
-    assert.match(await summaryText(c.html('?kind=failure')), /Resolved failure reports 6 calls\/task saved/);
-    assert.match(await summaryText(c.html('?kind=missing')), /Resolved missing reports No comparable tool-call measurements yet No missing reports resolved yet/);
-    assert.match(await summaryText(c.html('?status=new&kind=failure')), /Resolved failure reports · not affected by the status filter 6 calls\/task saved/);
+    assert.match(await summaryText(c.html()), /All resolved reports Tool-call reduction 8 calls\/task saved/);
+    assert.match(await summaryText(c.html('?kind=failure')), /Resolved failure reports Tool-call reduction 6 calls\/task saved/);
+    assert.match(await summaryText(c.html('?kind=missing')), /Resolved missing reports Tool-call reduction Not measured No comparable tool-call measurements yet Token reduction Not measured No comparable token measurements yet No missing reports resolved yet/);
+    assert.match(await summaryText(c.html('?status=new&kind=failure')), /Resolved failure reports · not affected by the status filter Tool-call reduction 6 calls\/task saved/);
     assert.doesNotMatch(await summaryText(c.html('?status=resolved')), /not affected/);
     for (let i = 0; i < PAGE_SIZE; i++) c.store.create({ tool: 'Fixture', kind: 'other', summary: `filler ${i}` });
     assert.doesNotMatch(await c.html('?page=2'), /impact-summary/);
@@ -933,6 +1009,7 @@ describe('quantitative impact', () => {
     assert.doesNotMatch(text, /[−+]0%/);
     const summary = await summaryText(c.html());
     assert.match(summary, /1 calls\/task saved Reduced 10,000 → 9,999 \(−0\.01%\) 1 fix/);
+    assert.match(summary, /1 tokens\/run saved Reduced 100,000 → 99,999 \(−0\.001%\) 1 fix/);
     assert.doesNotMatch(summary, /\(0%\)|[−+]0%/);
 
     const huge = await fresh();
