@@ -4,6 +4,8 @@ import { homedir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import {
+  allImpactUnits,
+  impactMetrics,
   metricTrend,
   parseStoredImpact,
   summarizeImpact,
@@ -24,6 +26,9 @@ export const outcomeGroups = [...completionOutcomes, 'unknown'] as const;
 export const measurements = ['measured', 'unmeasured', 'worsened'] as const;
 export const noteFilters = ['with', 'without'] as const;
 export type ReportFilters = {
+  open?: 'yes';
+  metric?: string;
+  unit?: string;
   age?: typeof ageGroups[number];
   outcome?: typeof outcomeGroups[number];
   measurement?: typeof measurements[number];
@@ -82,7 +87,11 @@ function validText(value: unknown, max: number) {
 export function isReportFilters(value: Record<string, unknown>): value is ReportFilters {
   const { status, kind, sort, from, to, q, tool } = value;
   const { age, outcome, measurement, note, summary } = value;
-  return (age === undefined || ageGroups.some(key => key === age)) &&
+  const { open, metric, unit } = value;
+  return (open === undefined || open === 'yes') &&
+    (metric === undefined || impactMetrics.some(key => key === metric)) &&
+    (unit === undefined || allImpactUnits.some(key => key === unit)) &&
+    (age === undefined || ageGroups.some(key => key === age)) &&
     (outcome === undefined || outcomeGroups.some(key => key === outcome)) &&
     (measurement === undefined || measurements.some(key => key === measurement)) &&
     (note === undefined || noteFilters.some(key => key === note)) &&
@@ -118,6 +127,10 @@ function reportWhere(filters: ReportFilters, status?: Status, kind?: Kind) {
   if (filters.tool) add('tool = ?', filters.tool.trim());
   if (filters.summary) add('summary = ?', filters.summary.trim());
   if (filters.note) add(filters.note === 'with' ? "coalesce(trim(human_note), '') <> ''" : "coalesce(trim(human_note), '') = ''");
+  if (filters.open) add("status <> 'resolved'");
+  if (filters.metric || filters.unit) {
+    add("status = 'resolved' AND has_metric(impact_json, ?, ?)", filters.metric ?? '', filters.unit ?? '');
+  }
   if (filters.age) add(`status <> 'resolved' AND ${ageBucket} = ?`, filters.age);
   if (filters.outcome) add("status = 'resolved' AND coalesce(completion_outcome, 'unknown') = ?", filters.outcome);
   if (filters.measurement) {
@@ -141,6 +154,49 @@ function toReport(row: RawReportRow | undefined): Report | undefined {
   if (!row) return undefined;
   const { impact_json, ...rest } = row;
   return { ...rest, impact: parseStoredImpact(impact_json) };
+}
+
+const dayMs = 86_400_000;
+export function trendPeriods(filters: ReportFilters) {
+  if (!isReportFilters(filters)) throw new TypeError('Invalid report filters');
+  const today = new Date().toISOString().slice(0, 10);
+  const start = filters.from ? Date.parse(filters.from) : Date.parse(filters.to ?? today) - 13 * dayMs;
+  const length = filters.to ? (Date.parse(filters.to) - start) / dayMs + 1 : 14;
+  if (length > 90 || start - length * dayMs < Date.parse('0001-01-01') ||
+      start + (length - 1) * dayMs > Date.parse('9999-12-31')) {
+    throw new RangeError('Invalid trend period');
+  }
+  function period(first: number) {
+    const days = Array.from({ length }, (_, i) => ({
+      day: new Date(first + i * dayMs).toISOString().slice(0, 10), total: 0,
+    }));
+    return { from: days[0].day, to: days[length - 1].day, total: 0, open: 0, resolved: 0, days };
+  }
+  return { current: period(start), previous: period(start - length * dayMs) };
+}
+
+type TrendTool = { tool: string; total: number; open: number; previous: number; previousOpen: number };
+type TrendEffect = {
+  metric: string; unit: string; before: number; after: number; count: number; improved: number; worsened: number;
+};
+
+function collectEffects(effects: Map<string, TrendEffect>, raw: unknown, filters: ReportFilters) {
+  const impact = parseStoredImpact(raw);
+  if (impact?.status !== 'measured') return;
+  for (const item of impact.metrics) {
+    const { metric, unit } = item;
+    if ((filters.metric && metric !== filters.metric) || (filters.unit && unit !== filters.unit)) continue;
+    const key = metric + ':' + unit;
+    const group = effects.get(key) ?? { metric, unit, before: 0, after: 0, count: 0, improved: 0, worsened: 0 };
+    // A ratio is recorded as a numerator with a per-sample denominator.
+    group.before += item.before / (item.denominator ?? 1);
+    group.after += item.after / (item.denominator ?? 1);
+    group.count++;
+    const trend = metricTrend(item);
+    if (trend === 'improved') group.improved++;
+    if (trend === 'regressed') group.worsened++;
+    effects.set(key, group);
+  }
 }
 
 export function openStore(dir = process.env.PAPERCUTS_DATA_DIR ?? join(homedir(), '.papercuts')) {
@@ -197,6 +253,11 @@ export function openStore(dir = process.env.PAPERCUTS_DATA_DIR ?? join(homedir()
     db.close();
     throw error;
   }
+  db.function('has_metric', { deterministic: true, directOnly: true }, (raw, metric, unit) => {
+    const impact = parseStoredImpact(raw);
+    return Number(impact?.status === 'measured' && impact.metrics.some(item =>
+      (!metric || item.metric === metric) && (!unit || item.unit === unit)));
+  });
   db.function('measurement', { deterministic: true, directOnly: true }, raw => {
     const impact = parseStoredImpact(raw);
     if (impact?.status !== 'measured') return 'unmeasured';
@@ -256,6 +317,42 @@ export function openStore(dir = process.env.PAPERCUTS_DATA_DIR ?? join(homedir()
   return {
     repetitions,
     resolutionSummary,
+    trends(filters: ReportFilters = {}) {
+      const { current, previous } = trendPeriods(filters);
+      const days = new Map([...previous.days, ...current.days].map(day => [day.day, day]));
+      const byTool = new Map<string, TrendTool>();
+      const byMetric = new Map<string, TrendEffect>();
+      const { where, params } = reportWhere({ ...filters, from: previous.from, to: current.to });
+      // Read both periods from one snapshot without retaining reports or previous-period impact data.
+      const rows = db.prepare(`SELECT substr(created_at, 1, 10) AS day, tool, status,
+        CASE WHEN created_at >= ? AND status = 'resolved' THEN impact_json END AS impact
+        FROM reports ${where} ORDER BY created_at DESC, id DESC`).iterate(current.from, ...params);
+      for (const row of rows) {
+        const { day, tool, status } = row as { day: string; tool: string; status: Status };
+        const bucket = days.get(day);
+        if (!bucket) continue;
+        bucket.total++;
+        const period = day >= current.from ? current : previous;
+        const open = status !== 'resolved';
+        period.total++;
+        period[open ? 'open' : 'resolved']++;
+        const group = byTool.get(tool) ?? { tool, total: 0, open: 0, previous: 0, previousOpen: 0 };
+        if (period === current) {
+          group.total++;
+          if (open) group.open++;
+          else collectEffects(byMetric, row.impact, filters);
+        } else {
+          group.previous++;
+          if (open) group.previousOpen++;
+        }
+        byTool.set(tool, group);
+      }
+      const tools = [...byTool.values()].sort((a, b) => b.total - a.total || b.previous - a.previous || a.tool.localeCompare(b.tool));
+      const effects = [...byMetric.values()].map(group => ({
+        ...group, before: group.before / group.count, after: group.after / group.count,
+      })).sort((a, b) => b.count - a.count || a.metric.localeCompare(b.metric) || a.unit.localeCompare(b.unit));
+      return { current, previous, tools, effects };
+    },
     insights(filters: ReportFilters = {}) {
       const { where, params } = reportWhere(filters);
       const ages = { '0-6': 0, '7-29': 0, '30-89': 0, '90+': 0 };

@@ -111,7 +111,15 @@ main.addEventListener('click', event => {
   copyId(button);
 });
 
+// Start at the latest day on small screens. Polls preserve the reader's position.
+const dailyStrip = main.querySelector('.trend-scroll');
+if (dailyStrip) dailyStrip.scrollLeft = dailyStrip.scrollWidth;
+
 function syncList(next) {
+  const positions = ['.trend-scroll', '.trend-table'].map(selector => {
+    const region = main.querySelector(selector);
+    return region && { selector, left: region.scrollLeft, top: region.scrollTop };
+  });
   const visible = panel() && !panel().hidden;
   if (main.isEqualNode(next)) return;
   const active = document.activeElement;
@@ -135,6 +143,9 @@ function syncList(next) {
       if (old && fresh && old.isEqualNode(fresh)) fresh.replaceWith(old);
     }
     current.replaceChildren(...incoming.childNodes);
+  }
+  for (const position of positions) {
+    if (position) main.querySelector(position.selector)?.scrollTo(position.left, position.top);
   }
   initQueue(visible);
   const target = link ? Array.from(main.querySelectorAll('a')).find(a => a.href === link)

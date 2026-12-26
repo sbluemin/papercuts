@@ -1,3 +1,4 @@
+import { trends, trendCss } from './trends.ts';
 import { inboxCss } from './inbox.ts';
 // Papercuts local dashboard: a loopback-only web UI over the shared report store.
 //
@@ -20,7 +21,7 @@ import { join } from 'node:path';
 import { IMPACT_MAX_DECIMALS, metricSpecs, metricTrend, roundMetric, type ImpactCategory, type ImpactMetric, type ImpactSummary, type MetricTrend, type UnitReductionSummary } from './impact.ts';
 import { analysis, analysisStyles } from './analysis.ts';
 import { chartStyles, charts, comparison } from './charts.ts';
-import { isReportFilters, type ReportFilters, isKind, isReportId, isStatus, kinds, openStore, statuses, type Kind, type Report, type Status, type Store } from './store.ts';
+import { trendPeriods, isReportFilters, type ReportFilters, isKind, isReportId, isStatus, kinds, openStore, statuses, type Kind, type Report, type Status, type Store } from './store.ts';
 
 export const DEFAULT_PORT = 4317;
 export const PAGE_SIZE = 25;
@@ -57,14 +58,14 @@ const when = (iso: string) => {
 
 // ---------- views ----------
 
-type ListView = ReportFilters & { page: number; mode?: 'analysis' };
+type ListView = ReportFilters & { page: number; mode?: 'analysis' | 'trends' };
 
 function listQuery(view: ListView): string {
   const { status, kind, page } = view;
   const q = new URLSearchParams();
   if (status) q.set('status', status);
   if (kind) q.set('kind', kind);
-  for (const key of ['q', 'tool', 'from', 'to', 'sort', 'mode', 'age', 'measurement', 'outcome', 'note', 'summary'] as const) {
+  for (const key of ['q', 'tool', 'from', 'to', 'sort', 'mode', 'age', 'measurement', 'outcome', 'note', 'summary', 'open', 'metric', 'unit'] as const) {
     if (view[key]) q.set(key, view[key]);
   }
   if (page > 1) q.set('page', String(page));
@@ -87,10 +88,10 @@ function kindMark(kind: Kind): string {
 function controls(view: ListView) {
   const href = (patch: Partial<ListView>) => '/' + esc(listQuery({ ...view, ...patch, page: 1 }));
   const labels = { status: 'Status', kind: 'Kind', q: 'Search', tool: 'Tool', from: 'From', to: 'Through',
-    age: 'Open days', outcome: 'Outcome', measurement: 'Impact', note: 'Note', summary: 'Exact summary' };
+    age: 'Open days', outcome: 'Outcome', measurement: 'Impact', note: 'Note', summary: 'Exact summary', open: 'Open', metric: 'Metric', unit: 'Unit' };
   const active = (Object.keys(labels) as (keyof typeof labels)[]).map(key => {
     const value = view[key];
-    if (!value) return '';
+    if (!value || (view.mode === 'trends' && (key === 'from' || key === 'to'))) return '';
     const label = labels[key] + ' · ' + (key === 'outcome' ? value.replace('_', ' ') : value);
     return `<a href="${href({ [key]: undefined })}" aria-label="Remove ${text(label)}">${text(label)} <span aria-hidden="true">×</span></a>`;
   }).join('');
@@ -99,9 +100,9 @@ function controls(view: ListView) {
   const ranges = [1, 7, 30].map(n =>
     `<a href="${href({ from: day(n - 1), to: day(0) })}">${n === 1 ? 'Today' : 'Last ' + n + ' days'}</a>`).join('');
   return `<div class="workbench">
-<nav class="modes" aria-label="Report view"><a href="${href({ mode: undefined })}"${!view.mode ? ' aria-current="page"' : ''}>Explore</a><a href="${href({ mode: 'analysis' })}"${view.mode ? ' aria-current="page"' : ''}>Analysis</a></nav>
+<nav class="modes" aria-label="Report view"><a href="${href({ mode: undefined })}"${!view.mode ? ' aria-current="page"' : ''}>Explore</a><a href="${href({ mode: 'analysis' })}"${view.mode === 'analysis' ? ' aria-current="page"' : ''}>Analysis</a><a href="${href({ mode: 'trends' })}"${view.mode === 'trends' ? ' aria-current="page"' : ''}>Trends</a></nav>
 <nav class="ranges" aria-label="Quick dates in UTC">${ranges}</nav>
-<a class="export" download href="/summary.json${esc(listQuery({ ...view, mode: undefined, page: 1 }))}">Download JSON ↓</a>
+<a class="export" download href="/summary.json${esc(listQuery({ ...view, mode: view.mode === 'trends' ? 'trends' : undefined, page: 1 }))}">Download JSON ↓</a>
 </div>${active ? `<nav class="applied" aria-label="Active filters">${active}</nav>` : ''}`;
 }
 
@@ -110,7 +111,7 @@ function explorer(view: ListView, tools: string[]) {
     `<option value="${text(value)}"${selected === value ? ' selected' : ''}>${text(label)}</option>`;
   if (view.tool && !tools.includes(view.tool)) tools.unshift(view.tool);
   return `<form class="explorer" action="/" method="get" role="search">
-${['mode', 'age', 'measurement', 'outcome', 'summary'].map(key => {
+${['mode', 'age', 'measurement', 'outcome', 'summary', 'open', 'metric', 'unit'].map(key => {
   const value = view[key as keyof ListView];
   return value ? `<input type="hidden" name="${key}" value="${esc(value)}">` : '';
 }).join('')}
@@ -329,11 +330,48 @@ function idMark(id: string, shown: string, tag: 'span' | 'dd'): string {
   return `<${tag} class="id"${copy}>${text(shown)}</${tag}>`;
 }
 
+function periodComparison(store: Store, view: ListView) {
+  const data = store.trends(view);
+  const { current, previous } = data;
+  const link = (patch: ReportFilters) => '/' + listQuery({ ...view, ...patch, mode: undefined, page: 1 });
+  const move = (direction: number, label: string) => {
+    const shift = (day: string) => new Date(Date.parse(day) + direction * current.days.length * 86400000).toISOString().split('T')[0];
+    const target = { ...view, from: shift(current.from), to: shift(current.to) };
+    try { trendPeriods(target); } catch { return ''; }
+    return `<a href="/${esc(listQuery(target))}">${label}</a>`;
+  };
+  function measure(key: 'total' | 'open' | 'resolved', label: string, filter: ReportFilters) {
+    // A narrower status selection must never be widened by a zero-count link.
+    if (key === 'resolved' && view.status && view.status !== 'resolved') {
+      return '<div data-series="resolved"><h2>Resolved</h2><span>Outside status filter</span></div>';
+    }
+    const diff = current[key] - previous[key];
+    const delta = (diff > 0 ? '+' : '') + diff;
+    const rate = previous[key] ? ' (' + (diff > 0 ? '+' : '') + Number((100 * diff / previous[key]).toFixed(1)) + '%)' : '';
+    const prior = { ...filter, from: previous.from, to: previous.to };
+    return `<div data-series="${key}"><h2>${label}</h2>
+      <a class="currentCount" href="${esc(link(filter))}">${current[key]}</a>
+      <span>${delta}${rate}</span>
+      <a class="priorCount" href="${esc(link(prior))}">Previous ${previous[key]}</a></div>`;
+  }
+  const window = (period: typeof current) => `${period.from} – ${period.to}`;
+  return `<div class="trends">
+    <div class="periodHead"><h1>${current.days.length}-day comparison</h1>
+    <nav aria-label="Change period">${move(-1, '← Earlier')}${move(1, 'Later →')}</nav></div>
+    <p class="periodRange"><strong>${window(current)}</strong> vs ${window(previous)} · UTC</p>
+    <div class="periodTotals">${measure('total','Filed',{})}${measure('open','Still open',{open:'yes'})}${measure('resolved','Resolved',{status:'resolved'})}</div>
+    <p class="periodNote">Grouped by filing date. Status reflects today, including changes made after each period.</p>
+    ${trends(data, link)}</div>`;
+}
+
 function renderList(store: Store, view: ListView, dataLabel: string): string {
   const { status, kind, page, mode, ...criteria } = view;
-  const narrowed = !!(criteria.q || criteria.tool || criteria.from || criteria.to || criteria.note || criteria.age || criteria.outcome || criteria.measurement || criteria.summary);
+  const narrowed = !!(criteria.q || criteria.tool || criteria.from || criteria.to || criteria.note || criteria.age || criteria.outcome || criteria.measurement || criteria.summary || criteria.metric || criteria.unit || criteria.open);
   const counts = store.counts(criteria);
   const header = `<details class="refine" open><summary>Search &amp; filters</summary><div id="facets">${filters(view, counts)}</div>${explorer(view, store.tools())}</details>`;
+  if (mode === 'trends') {
+    return shell('Papercuts trends', `${header}<div id="results">${controls(view)}${periodComparison(store, view)}</div>`, dataLabel);
+  }
   if (mode) {
     const panel = analysis(store.insights(view), patch => {
       // Measured includes regressions. Keep the narrower scope when drilling into its count.
@@ -680,6 +718,21 @@ ${analysisStyles}
 @media (prefers-reduced-motion:reduce){*{transition:none!important}}
 [hidden]{display:none!important}
 ${inboxCss}
+${trendCss}
+.periodHead,.periodHead nav{display:flex;align-items:center;justify-content:space-between;gap:.5rem 1rem;flex-wrap:wrap}
+.periodHead{margin-top:.6rem}
+.periodHead h1{font-size:clamp(1.5rem,3vw,2rem);letter-spacing:-.03em}
+.periodHead a,.periodRange,.periodNote,.periodTotals{font-size:.875rem;font-variant-numeric:tabular-nums}
+.periodHead a{padding:.6rem 0;color:var(--accent)}
+.periodRange,.periodNote,.periodTotals .priorCount{color:var(--muted)}
+.periodRange strong{color:var(--accent)}
+.periodTotals{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));border-block:1px solid var(--line);margin:1.1rem 0 .65rem;padding:1rem 0}
+.periodTotals div+div{border-left:1px solid var(--line);padding-left:clamp(.4rem,3vw,3rem)}
+.periodTotals h2{font-size:.95rem}
+.periodTotals .currentCount{font-size:clamp(1.6rem,3vw,2.25rem);font-weight:650;color:var(--accent);text-decoration:none;margin-right:.5rem}
+.periodTotals .priorCount{display:block;width:fit-content}
+.periodTotals a:hover{text-decoration:underline}
+@media(max-width:38rem){.periodTotals span{display:block}.periodTotals,.periodTotals h2,.periodRange,.periodNote{font-size:.78rem}.periodHead nav{width:100%}.periodRange strong{display:block}}
 `;
 
 // ---------- HTTP plumbing ----------
@@ -785,12 +838,25 @@ export async function startDashboard(options: DashboardOptions): Promise<Dashboa
     if (page > MAX_PAGE) return fail(req, res, 400, 'Unknown page', 'That page is out of range.');
     const param = (key: string) => url.searchParams.get(key)?.trim() || undefined;
     const criteria = { q: param('q'), tool: param('tool'), from: param('from'), to: param('to'), sort: param('sort'),
-      age: param('age'), outcome: param('outcome'), measurement: param('measurement'), note: param('note'), summary: param('summary') };
+      age: param('age'), outcome: param('outcome'), measurement: param('measurement'), note: param('note'), summary: param('summary'),
+      open: param('open'), metric: param('metric'), unit: param('unit') };
     if (!isReportFilters(criteria)) return fail(req, res, 400, 'Invalid filters', 'Check the search length, tool, sort order and UTC date range.');
     const filters = { status, kind, ...criteria };
-    const view: ListView = { ...filters, page, mode: param('mode') === 'analysis' ? 'analysis' : undefined };
+    const mode = param('mode');
+    const view: ListView = { ...filters, page, mode: mode === 'trends' || mode === 'analysis' ? mode : undefined };
+    if (mode === 'trends' && (path === '/' || path === '/summary.json')) {
+      try {
+        const { from, to } = trendPeriods(filters).current;
+        Object.assign(filters, { from, to });
+        Object.assign(view, { from, to });
+      } catch (error) {
+        if (!(error instanceof RangeError)) throw error;
+        return send(req, res, 400, notice('Choose a shorter comparison', 'Select 1–90 days with room for an equal previous period.', dataLabel,
+          `<a class="button" href="/${esc(listQuery({ ...view, from: undefined, to: undefined }))}">Compare the last 14 days</a>`));
+      }
+    }
     if (path === '/summary.json') {
-      const payload = { filters, aggregate: store.aggregate(filters), insights: store.insights(filters), impact: store.impactSummary(undefined, filters) };
+      const payload = { filters, trends: mode === 'trends' ? store.trends(filters) : undefined, aggregate: store.aggregate(filters), insights: store.insights(filters), impact: store.impactSummary(undefined, filters) };
       return send(req, res, 200, JSON.stringify(payload, null, 2), 'application/json; charset=utf-8',
         { 'Content-Disposition': 'attachment; filename="papercuts-summary.json"' });
     }
