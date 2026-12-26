@@ -100,3 +100,26 @@ test('neighbors follow each filtered ordering including ties, both endpoints and
     }));
   }
 });
+
+test('tool and priority sorts retain filtered order across pages and neighbors', t => {
+  const { store, db } = setup(t);
+  const date = db.prepare('UPDATE reports SET created_at = ? WHERE id = ?');
+  const ids = ['Zulu', 'alpha', 'Beta', 'alpha', 'Charlie'].map((tool, i) => {
+    const { id } = store.create({ ...report, tool });
+    date.run(`2025-01-0${i + 1}T00:00:00.000Z`, id);
+    store.setHumanNote(id, i === 4 ? '검토 100XX' : '검토 100%_');
+    return id;
+  });
+  store.setStatus(ids[0], 'resolved');
+  store.setStatus(ids[1], 'reviewing');
+  store.setStatus(ids[3], 'resolved');
+  const q = '검토 100%_';
+  assert.equal(store.aggregate({ q }).total, 4);
+  for (const [sort, indices] of [['tool', [3, 1, 2, 0]], ['priority', [1, 2, 0, 3]]] as const) {
+    const filters = { sort, q };
+    const ordered = indices.map(i => ids[i]);
+    const pages = [0, 2].flatMap(offset => store.list(2, offset, undefined, undefined, filters));
+    assert.deepEqual(pages.map(row => row.id), ordered);
+    assert.equal(store.neighbors(ordered[1], filters)?.next, ordered[2]);
+  }
+});

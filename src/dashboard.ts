@@ -1,3 +1,4 @@
+import { inboxCss } from './inbox.ts';
 // Papercuts local dashboard: a loopback-only web UI over the shared report store.
 //
 //   POST /reports/<id>/note     edit the human note (same protections as status)
@@ -115,10 +116,10 @@ ${['mode', 'age', 'measurement', 'outcome', 'summary'].map(key => {
 }).join('')}
 ${view.status ? `<input type="hidden" name="status" value="${view.status}">` : ''}
 ${view.kind ? `<input type="hidden" name="kind" value="${view.kind}">` : ''}
-<label>Search<input type="search" name="q" placeholder="Summary, tool or report ID" value="${text(view.q ?? '')}" pattern=".{0,200}"></label>
+<label>Search<input type="search" name="q" placeholder="Summary, tool, note or ID" value="${text(view.q ?? '')}" pattern=".{0,200}"></label>
 <label>Tool<select name="tool"><option value="">All tools</option>${tools.map(t => option(t, t, view.tool)).join('')}</select></label>
 <label>Human note<select name="note"><option value="">Any</option>${option('with','With note',view.note)}${option('without','No note',view.note)}</select></label>
-<label>Sort by<select name="sort"><option value="">Newest first</option>${option('oldest','Oldest first',view.sort)}${option('updated','Recently updated',view.sort)}</select></label>
+<label>Sort by<select name="sort"><option value="">Newest first</option>${option('oldest','Oldest first',view.sort)}${option('updated','Recently updated',view.sort)}${option('priority','Oldest open first',view.sort)}${option('tool','Tool name',view.sort)}</select></label>
 <label>From (UTC)<input type="date" name="from" value="${view.from ?? ''}"></label>
 <label>Through (UTC)<input type="date" name="to" value="${view.to ?? ''}"></label>
 <button type="submit">Apply</button><a href="/">Reset</a>
@@ -144,7 +145,7 @@ function filters(view: ListView, counts: ReturnType<Store['counts']>): string {
   };
   const byStatus = [undefined, ...statuses].map(s => choice(s, kind, s ? statusLabel[s] : 'All')).join('');
   const byKind = [undefined, ...kinds].map(k => choice(status, k, k ? kindMark(k) : 'All kinds')).join('');
-  return `<div class="list-head"><h1 class="page-title">Reports</h1>
+  return `<div class="list-head"><span class="page-title">Status</span>
 <nav class="filter" aria-label="Filter by status"><ul>${byStatus}</ul></nav></div>
 <nav class="filter kinds" aria-label="Filter by kind"><ul>${byKind}</ul></nav>`;
 }
@@ -332,7 +333,7 @@ function renderList(store: Store, view: ListView, dataLabel: string): string {
   const { status, kind, page, mode, ...criteria } = view;
   const narrowed = !!(criteria.q || criteria.tool || criteria.from || criteria.to || criteria.note || criteria.age || criteria.outcome || criteria.measurement || criteria.summary);
   const counts = store.counts(criteria);
-  const header = `<div id="facets">${filters(view, counts)}</div>${explorer(view, store.tools())}`;
+  const header = `<details class="refine" open><summary>Search &amp; filters</summary><div id="facets">${filters(view, counts)}</div>${explorer(view, store.tools())}</details>`;
   if (mode) {
     const panel = analysis(store.insights(view), patch => {
       // Measured includes regressions. Keep the narrower scope when drilling into its count.
@@ -358,7 +359,7 @@ function renderList(store: Store, view: ListView, dataLabel: string): string {
       const st: Status = isStatus(r.status) ? r.status : 'new';
       const summary = text(r.summary);
       const head = isReportId(r.id) ? `<a href="/reports/${esc(encodeURIComponent(r.id))}${query}">${summary}</a>` : summary;
-      return `<li class="report stitched" data-status="${st}"><h2 class="summary">${head}</h2><p class="state badge" data-status="${st}">${esc(statusLabel[st])}</p><p class="meta">${kindMark(r.kind)}<span class="tool">${text(r.tool)}</span>${when(r.created_at)}${age(r.created_at, st)}</p>${idMark(r.id, r.id.slice(0, 11), 'span')}</li>`;
+      return `<li class="report stitched" data-status="${st}"><h2 class="summary">${head}</h2><p class="state badge" data-status="${st}">${esc(statusLabel[st])}</p><p class="meta">${kindMark(r.kind)}<span class="tool">${text(r.tool)}</span>${when(r.created_at)}${age(r.created_at, st)}</p>${idMark(r.id, r.id.slice(0, 11), 'span')}<button class="peek" hidden aria-controls="preview">Preview</button></li>`;
     }).join('')}</ol>`;
   }
   const pageHref = (n: number) => '/' + esc(listQuery({ ...view, page: n }));
@@ -368,7 +369,17 @@ function renderList(store: Store, view: ListView, dataLabel: string): string {
   // The tool-call summary stays off the brand-new empty screen and later pages.
   const summary = page === 1 && counts.some(row => row.total > 0) ? impactSummary(store.impactSummary(kind, criteria), kind, status, narrowed) : '';
   const overview = page === 1 ? charts(store.aggregate(view), tool => '/' + listQuery({ ...view, page: 1, tool })) : '';
-  const body = `${header}<div id="results">${controls(view)}${overview}${summary ? '<a class="jump" href="#impact-summary-h">View impact summary ↓</a>' : ''}${content}${pager}${summary}</div>`;
+  const total = counts.reduce((n, row) => (!status || row.status === status) && (!kind || row.kind === kind) ? n + row.total : n, 0);
+  const start = (page - 1) * PAGE_SIZE;
+  const body = `${header}<div id="results">${controls(view)}
+<div class="queueBar"><h1>Reports <small>${rows.length && total > PAGE_SIZE ? (start+1)+'–'+Math.min(start+PAGE_SIZE,total)+' of ' : ''}${total}</small></h1>
+<button class="density" hidden aria-pressed="false">Compact</button>
+${overview ? '<a href="#overview">Overview ↓</a>' : ''}</div>
+<div class="desk"><div class="queue">${content}${pager}</div>
+<aside id="preview" aria-label="Report preview" class="inspector" hidden>
+<div class="previewNav"><button class="prevPeek" aria-label="Previous preview">↑</button><span></span><button class="nextPeek" aria-label="Next preview">↓</button><button class="closePeek">Close</button></div>
+<div class="previewBody" aria-live="polite"></div></aside></div>
+<section id="overview">${overview}${summary ? '<a class="jump" href="#impact-summary-h">View impact summary ↓</a>' : ''}${summary}</section></div>`;
   return shell('Papercuts reports', body, dataLabel);
 }
 
@@ -667,6 +678,8 @@ ${analysisStyles}
 @media(max-width:67rem){.explorer{grid-template-columns:repeat(5,minmax(0,1fr))}.explorer label:first-of-type{grid-column:span 2}.explorer button{grid-column:span 2}}
 @media(max-width:43rem){.explorer{grid-template-columns:repeat(2,minmax(0,1fr))}.explorer label:nth-of-type(4){grid-column:span 2}.explorer button{grid-column:auto}.explorer input,.explorer select{font-size:1rem;padding:0 .25rem}}
 @media (prefers-reduced-motion:reduce){*{transition:none!important}}
+[hidden]{display:none!important}
+${inboxCss}
 `;
 
 // ---------- HTTP plumbing ----------

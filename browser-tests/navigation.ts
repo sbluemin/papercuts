@@ -23,6 +23,7 @@ test('date shortcuts, removable filters, filtered export and detail navigation a
   const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
   page.setDefaultTimeout(6000);
   await page.goto(dashboard.url);
+  await page.locator(".refine summary").click();
   await page.fill('[name=q]', 'Retry');
   await page.selectOption('[name=note]', 'with');
   await page.selectOption('[name=sort]', 'oldest');
