@@ -148,7 +148,7 @@ function syncDetail(next, receipt) {
     main.querySelector('.statuses').replaceWith(next.querySelector('.statuses'));
     feedback('.status-bar', '', '');
   }
-  for (const selector of ['.detail-head', '.detail-body', '.detail-foot']) {
+  for (const selector of ['.adjacent', '.detail-head', '.detail-body', '.detail-foot']) {
     const old = main.querySelector(selector);
     const fresh = next.querySelector(selector);
     if (!old.isEqualNode(fresh)) old.replaceWith(fresh);
@@ -285,11 +285,12 @@ if (explorer) {
   explorer.addEventListener('input', constrainDates);
   // Switching facets applies pending search criteria and starts at page one.
   main.addEventListener('click', event => {
-    const link = event.target.closest('.filter a, .chart-tools a');
+    const link = event.target.closest('.filter a, .chart-tools a, .modes a, .ranges a');
     if (!link || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey || event.button) return;
     if (!explorer.reportValidity()) return event.preventDefault();
     const target = new URL(link.href);
-    for (const key of ['q', 'tool', 'from', 'to', 'sort']) {
+    for (const key of ['q', 'tool', 'from', 'to', 'sort', 'note']) {
+      if ((key === 'from' || key === 'to') && link.closest('.ranges')) continue;
       if (key === 'tool' && link.closest('.chart-tools')) continue;
       const value = explorer.elements.namedItem(key).value.trim();
       if (value) target.searchParams.set(key, value);
