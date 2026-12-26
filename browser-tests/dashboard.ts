@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test, type TestContext } from 'node:test';
-import { chromium } from 'playwright';
+import { chromium, type Locator } from 'playwright';
 import { startDashboard, PAGE_SIZE } from '../src/dashboard.ts';
 import type { ImpactInput, ImpactMetricInput } from '../src/impact.ts';
 import { openStore } from '../src/store.ts';
@@ -621,7 +621,7 @@ test('375px light and dark views show the tool-call summary and every impact sta
         assert.equal(await page.locator('.impact .impact-title').innerText(), 'Quantitative impact (earlier fix)');
         // The preserved-record note comes before both the earlier impact and the postmortem.
         const order = await page.locator('.resolution').evaluate(el => [...el.children].map(c => c.className || c.tagName));
-        assert.deepEqual(order.slice(1), ['completion-comment', 'note', 'impact', 'DL']);
+        assert.deepEqual(order.slice(1), ['completion-comment', 'note', 'impact', 'impact-comparison', 'DL']);
         assert.equal(await width(), 375);
       } finally {
         await page.close();
@@ -692,4 +692,231 @@ test('live list summary and detail impact follow a separate MCP process without 
   await list.locator('.coverage').getByText('Not measured').waitFor();
   assert.equal(await list.evaluate(() => document.documentElement.scrollWidth), 375);
   assert.equal(await detail.evaluate(() => document.documentElement.scrollWidth), 375);
+});
+
+// The copy receipt is visible, inside the viewport, and does not cover the ID it reports on.
+async function assertBeside(toast: Locator, button: Locator, width: number) {
+  await toast.evaluate(el => Promise.all(el.getAnimations().map(a => a.finished)));
+  assert.equal(await toast.evaluate(el => getComputedStyle(el).opacity), '1');
+  const t = (await toast.boundingBox())!;
+  const b = (await button.boundingBox())!;
+  assert.ok(t.x >= 0 && t.x + t.width <= width, `toast fits the viewport: ${JSON.stringify(t)}`);
+  assert.ok(t.y + t.height <= b.y || t.y >= b.y + b.height, `toast clears the ID: ${JSON.stringify({ t, b })}`);
+}
+
+test('report IDs copy the full receipt from the list and detail without opening or leaving the report', { timeout: 60_000 }, async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'papercuts-copy-id-'));
+  const store = openStore(dir);
+  const writer = openStore(dir);
+  const first = writer.create({ tool: 'Search', kind: 'failure', summary: 'Empty search failed' });
+  const second = writer.create({ tool: 'Export', kind: 'confusing', summary: 'Export label unclear' });
+  const dashboard = await startDashboard({ store, port: 0 });
+  const browser = await chromium.launch();
+  t.after(async () => {
+    await browser.close();
+    await dashboard.close();
+    writer.close();
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const errors: string[] = [];
+  for (const colorScheme of ['light', 'dark'] as const) {
+    const context = await browser.newContext({ colorScheme, viewport: { width: 375, height: 800 }, permissions: ['clipboard-read', 'clipboard-write'] });
+    const page = await context.newPage();
+    page.setDefaultTimeout(6000);
+    page.on('pageerror', error => errors.push(error.message));
+    const clipboard = () => page.evaluate(() => navigator.clipboard.readText());
+    const toast = page.locator('#copy-toast');
+    const listUrl = dashboard.url + '?kind=failure';
+    await page.goto(dashboard.url);
+    // Count only navigations after the first load.
+    const navigations: string[] = [];
+    page.on('request', req => { if (req.isNavigationRequest()) navigations.push(req.url()); });
+    await page.evaluate(() => navigator.clipboard.writeText(''));
+
+    // The list shows the short ID; the copy button carries the full receipt.
+    const copySecond = page.getByRole('button', { name: 'Copy report ID ' + second.id, exact: true });
+    assert.equal(await copySecond.innerText(), second.id.slice(0, 11));
+    // Global button styles (filled hover, 2.75rem touch height) must not leak onto the inline ID.
+    await copySecond.hover();
+    const hovered = await copySecond.evaluate(el => { const c = getComputedStyle(el); return { bg: c.backgroundColor, h: el.getBoundingClientRect().height, color: c.color, ink: getComputedStyle(document.documentElement).getPropertyValue('--ink').trim() }; });
+    assert.equal(hovered.bg, 'rgba(0, 0, 0, 0)');
+    assert.ok(hovered.h < 30, 'inline ID keeps its text height, got ' + hovered.h);
+    await copySecond.click();
+    assert.equal(await clipboard(), second.id);
+    assert.equal(await toast.getAttribute('role'), 'status');
+    await page.locator('#copy-toast[data-state=copied]').waitFor();
+    assert.equal(await toast.textContent(), 'Copied ' + second.id);
+    await assertBeside(toast, copySecond, 375);
+    assert.equal(page.url(), dashboard.url);
+    assert.deepEqual(navigations, [], 'copying an ID must not open the report');
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 375);
+    await toast.and(page.locator('[data-state]')).waitFor({ state: 'detached' });
+    assert.equal(await toast.textContent(), '');
+
+    // Keyboard copy, and focus stays on the ID when a live update re-renders the list.
+    const copyFirst = page.getByRole('button', { name: 'Copy report ID ' + first.id, exact: true });
+    await copyFirst.focus();
+    await page.keyboard.press('Enter');
+    assert.equal(await clipboard(), first.id);
+    const third = writer.create({ tool: 'CLI', kind: 'other', summary: 'Arrived while copying ' + colorScheme });
+    await page.getByText(third.summary).waitFor();
+    assert.equal(await page.locator('button.copy-id').count(), await page.locator('.report').count());
+    assert.equal(await page.evaluate(() => (document.activeElement as HTMLElement).dataset.copyId), first.id);
+    assert.deepEqual(navigations, []);
+
+    // The summary link still opens the report.
+    await page.goto(listUrl);
+    await page.getByRole('link', { name: first.summary, exact: true }).click();
+    await page.waitForURL(dashboard.url + 'reports/' + first.id + '?kind=failure');
+    const detailUrl = page.url();
+    const before = navigations.length;
+    await page.evaluate(() => navigator.clipboard.writeText(''));
+    const copyDetail = page.getByRole('button', { name: 'Copy report ID ' + first.id, exact: true });
+    assert.equal(await copyDetail.innerText(), first.id);
+    await copyDetail.click();
+    assert.equal(await clipboard(), first.id);
+    await page.locator('#copy-toast[data-state=copied]').waitFor();
+    assert.equal(await toast.textContent(), 'Copied ' + first.id);
+    await assertBeside(toast, copyDetail, 375);
+    assert.equal(page.url(), detailUrl);
+    assert.equal(navigations.length, before);
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 375);
+    await context.close();
+  }
+  // When both clipboard paths fail, the list points to the report and the detail selects its full ID.
+  const failing = await browser.newContext({ colorScheme: 'dark', viewport: { width: 375, height: 800 } });
+  await failing.addInitScript(() => {
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText: () => Promise.reject(new Error('denied')) } });
+    document.execCommand = () => false;
+  });
+  const denied = await failing.newPage();
+  denied.setDefaultTimeout(6000);
+  denied.on('pageerror', error => errors.push(error.message));
+  await denied.goto(dashboard.url);
+  await denied.getByRole('button', { name: 'Copy report ID ' + first.id, exact: true }).click();
+  const deniedToast = denied.locator('#copy-toast');
+  await denied.locator('#copy-toast[data-state=error]').waitFor();
+  assert.equal(await deniedToast.textContent(), 'Could not copy. Open the report to copy its full ID.');
+  assert.equal(denied.url(), dashboard.url);
+  await denied.goto(dashboard.url + 'reports/' + first.id);
+  await denied.getByRole('button', { name: 'Copy report ID ' + first.id, exact: true }).click();
+  await denied.locator('#copy-toast[data-state=error]').waitFor();
+  assert.equal(await deniedToast.textContent(), 'Could not copy automatically. The ID is selected: press Ctrl+C or ⌘C.');
+  assert.equal(await denied.evaluate(() => getSelection()?.toString()), first.id);
+  await assertBeside(deniedToast, denied.locator('button.copy-id'), 375);
+  // Readable in dark mode: dark text on the light error tone.
+  assert.deepEqual(await deniedToast.evaluate(el => [getComputedStyle(el).backgroundColor, getComputedStyle(el).color]), ['rgb(255, 146, 142)', 'rgb(19, 19, 21)']);
+  // The ID text can also be selected by dragging across it.
+  await denied.evaluate(() => getSelection()?.removeAllRanges());
+  const box = (await denied.locator('button.copy-id').boundingBox())!;
+  await denied.mouse.move(box.x + 2, box.y + box.height / 2);
+  await denied.mouse.down();
+  await denied.mouse.move(box.x + box.width - 2, box.y + box.height / 2, { steps: 5 });
+  await denied.mouse.up();
+  assert.ok((await denied.evaluate(() => getSelection()?.toString() ?? '')).length > 10, 'dragging selects the ID text');
+  await failing.close();
+  assert.deepEqual(errors, []);
+
+  // Without JavaScript the IDs stay plain text, with the full receipt in the title.
+  const page = await browser.newPage({ javaScriptEnabled: false });
+  await page.goto(dashboard.url);
+  assert.equal(await page.locator('button.copy-id').count(), 0);
+  assert.equal(await page.locator(`.report .id[title="${first.id}"]`).innerText(), first.id.slice(0, 11));
+  await page.goto(dashboard.url + 'reports/' + first.id);
+  assert.equal(await page.locator('.facts .id').innerText(), first.id);
+});
+
+test('explore synthetic reports, keep pending filters during polling and return from detail', { timeout: 60000 }, async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'pc-explore-'));
+  const store = openStore(dir);
+  const writer = openStore(dir);
+  const dashboard = await startDashboard({ store, port: 0, dataLabel: 'Synthetic sample' });
+  const browser = await chromium.launch();
+  t.after(async () => {
+    await browser.close();
+    await dashboard.close();
+    writer.close();
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const db = new DatabaseSync(join(dir, 'reports.sqlite'));
+  const date = db.prepare('UPDATE reports SET created_at = ? WHERE id = ?');
+  const examples = [
+    ['Search', 'Empty queries cause a timeout'],
+    ['Browser', 'Retry loses the active tab'],
+    ['Search', 'Retry duplicates the first result'],
+    ['Export', 'Retry drops the header row'],
+    ['Search', 'Retry ignores the date range'],
+    ['Browser', 'Retry clears the selected filters'],
+    ['Search', 'Retry changes the result order'],
+    ['Search', 'Retry requires a second confirmation'],
+  ];
+  const reports = examples.map(([tool, summary], i) => {
+    const report = writer.create({ tool, summary, kind: i === 7 ? 'inefficiency' : i === 6 ? 'confusing' : 'failure' });
+    date.run('2026-06-' + (10 + Math.floor(i / 3)) + 'T0' + i + ':30:00.000Z', report.id);
+    if (i === 3 || i === 6) writer.setStatus(report.id, 'reviewing');
+    return report;
+  });
+  db.close();
+  writer.resolve(reports[2].id, {
+    completion_comment: 'Retries now return unique results.',
+    cause: 'The first page was appended twice.', resolution: 'Replace duplicate pages.', prevention: 'Replay a two-page search.',
+    impact: { status: 'measured', condition: 'Same two-page search', evidence: 'Synthetic replay', metrics: [
+      { metric: 'tool_calls', before: 7, after: 2, unit: 'calls/task' },
+      { metric: 'tokens', before: 800, after: 920, unit: 'tokens/run' },
+    ] },
+  });
+  const page = await browser.newPage({ viewport: { width: 1440, height: 1040 } });
+  page.setDefaultTimeout(6000);
+  await page.goto(dashboard.url);
+  const q = page.locator('[name=q]');
+  await q.fill('Retry');
+  await q.evaluate((input: HTMLInputElement) => input.setSelectionRange(2, 4));
+  writer.create({ tool: 'Indexer', kind: 'missing', summary: 'No progress indicator' });
+  await page.getByText('No progress indicator').waitFor();
+  assert.deepEqual(await q.evaluate((el: HTMLInputElement) => [el === document.activeElement, el.value, el.selectionStart, el.selectionEnd]), [true, 'Retry', 2, 4]);
+  assert.equal(await page.locator('[name=tool] option').count(), 5);
+  await page.selectOption('[name=sort]', 'oldest');
+  await page.fill('[name=from]', '2026-06-10');
+  await page.fill('[name=to]', '2026-06-12');
+  await page.getByRole('button', { name: 'Apply' }).click();
+  assert.equal(await page.locator('.report').count(), 7);
+  assert.equal(await page.locator('.age').count(), 6);
+  assert.deepEqual(await page.locator('.chart-days .chart-row span').allTextContents(), ['2','3','2']);
+  assert.deepEqual(await page.locator('.report-charts figure:last-child .chart-row span:last-child').allTextContents(), ['4','2','1']);
+  assert.equal(await page.locator('.summary').first().innerText(), examples[1][1]);
+  const capture = async (name: string) => {
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+    if (process.env.PAPERCUTS_SCREENSHOTS) await page.screenshot({ path: join(process.env.PAPERCUTS_SCREENSHOTS, name + '.png'), fullPage: true });
+  };
+  await capture('desktop');
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.emulateMedia({ colorScheme: 'dark' });
+  await capture('mobile');
+  await page.locator('.chart-tools a').first().click();
+  assert.equal(await page.inputValue('[name=tool]'), 'Search');
+  assert.equal(await page.locator('.report').count(), 4);
+  await page.locator('.summary a').first().click();
+  assert.equal(await page.locator('.chart-pair[data-change=improved]').count(), 1);
+  assert.equal(await page.locator('.chart-pair[data-change=regressed]').count(), 1);
+  await capture('comparison');
+  await page.locator('.back a').click();
+  assert.equal(await q.inputValue(), 'Retry');
+  assert.equal(await page.inputValue('[name=sort]'), 'oldest');
+  await q.fill('duplicate');
+  await page.locator('.kinds a').nth(1).click();
+  assert.equal(await q.inputValue(), 'duplicate');
+  assert.equal(await page.locator('.report').count(), 1);
+  await page.locator('.summary a').click();
+  await page.getByRole('link', { name: 'All reports for this tool' }).click();
+  assert.equal(await page.locator('.report').count(), 5);
+  await q.fill(reports[2].id);
+  await q.press('Enter');
+  assert.equal(await page.locator('.report').count(), 1);
+  await page.selectOption('[name=tool]', 'Browser');
+  await page.getByRole('button', { name: 'Apply' }).click();
+  await page.getByText('No matching reports').waitFor();
+  await page.getByText('Reset', { exact: true }).click();
+  assert.equal(await page.locator('.report').count(), 9);
 });

@@ -526,3 +526,48 @@ void test('token summaries keep units separate, exclude context_size tokens, and
   equal(store.impactSummary('missing').resolvedTotal, 0);
   deepEqual(store.impactSummary('missing').tokensByUnit, []);
 });
+
+void test('explorer filters share inclusive UTC bounds, stable pages and unpaginated distributions', t => {
+  const dir = temporaryDir(t);
+  const store = openStore(dir);
+  t.after(() => store.close());
+  const first = store.create({ ...fixture, summary: '한글 50%_done', details: 'Private details' });
+  const last = store.create({ ...fixture, summary: '한글' });
+  const after = store.create({ ...fixture, tool: 'another', summary: '한글' });
+  store.setHumanNote(first.id, 'Private note');
+  store.resolve(first.id, fix);
+  store.resolve(after.id, fix);
+  const db = new DatabaseSync(join(dir, 'reports.sqlite'));
+  try {
+    const date = db.prepare('UPDATE reports SET created_at = ?, updated_at = ? WHERE id = ?');
+    date.run('2024-02-29T00:00:00.000Z', '2024-03-02T00:00:00.000Z', first.id);
+    date.run('2024-02-29T23:59:59.999Z', '2024-02-29T23:59:59.999Z', last.id);
+    date.run('2024-03-01T00:00:00.000Z', '2024-03-01T00:00:00.000Z', after.id);
+  } finally {
+    db.close();
+  }
+  const day = { from: '2024-02-29', to: '2024-02-29', q: '한글' };
+  deepEqual(store.tools(), ['another', 'fixture']);
+  deepEqual(store.list(10, 0, undefined, undefined, day).map(r => r.id), [last.id, first.id]);
+  equal(store.list(1, 1, undefined, undefined, { ...day, sort: 'oldest' })[0].id, last.id);
+  equal(store.list(1, 0, undefined, undefined, { sort: 'updated' })[0].id, first.id);
+  equal(store.list(1, 0, 'resolved', 'failure', { ...day, tool: 'fixture' })[0].id, first.id);
+  deepEqual(store.aggregate(day), {
+    total: 2, days: [{ day: day.from, total: 2 }], tools: [{ tool: 'fixture', total: 2 }],
+    statuses: [{ status: 'new', total: 1 }, { status: 'resolved', total: 1 }],
+  });
+  deepEqual(store.aggregate().tools, [{ tool: 'fixture', total: 2 }, { tool: 'another', total: 1 }]);
+  deepEqual(store.aggregate({ from: '2024-03-01' }).days, [{ day: '2024-03-01', total: 1 }]);
+  deepEqual(store.counts({ ...day, status: 'new', kind: 'failure' }).map(row => ({ ...row })), [{ status: 'new', kind: 'failure', total: 1 }]);
+  equal(store.impactSummary('failure', day).measuredToolCalls, 1);
+  equal(store.impactSummary(undefined, { status: 'new' }).resolvedTotal, 0);
+  equal(store.aggregate({ q: '%_DONE' }).total, 1);
+  equal(store.aggregate({ q: first.id.toUpperCase() }).total, 1);
+  equal(store.aggregate({ q: ' FIXT ' }).total, 2);
+  equal(store.aggregate({ tool: 'FIXTURE' }).total, 0);
+  for (const q of ['Private', fix.cause, fix.resolution, fix.prevention, fix.completion_comment, "' OR 1=1 --"]) {
+    deepEqual(store.aggregate({ q }), { total: 0, days: [], tools: [], statuses: [] });
+  }
+  throws(() => store.counts({ from: '2023-02-29' }), TypeError);
+  throws(() => store.list(1, 0, undefined, undefined, { sort: 'constructor' as never }), TypeError);
+});
