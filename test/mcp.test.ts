@@ -69,9 +69,13 @@ test('MCP negotiates a supported version and discovers reporting and processing 
   assert.equal(replies[2].result.serverInfo.name, 'papercuts');
   const tools = replies[3].result.tools;
   assert.deepEqual(tools.map((tool: { name: string }) => tool.name),
-    ['report_papercut', 'list_papercuts', 'get_papercut', 'update_papercut', 'aggregate_papercuts']);
+    ['report_papercut', 'list_papercuts', 'get_papercut', 'update_papercut', 'aggregate_papercuts', 'impact_summary_papercuts', 'repeat_papercuts']);
   assert.deepEqual(tools[4].annotations, { readOnlyHint: true, openWorldHint: false });
-  assert.deepEqual(Object.keys(tools[4].inputSchema.properties), ['status', 'kind', 'q', 'tool', 'from', 'to']);
+  assert.deepEqual(Object.keys(tools[4].inputSchema.properties), ['status', 'kind', 'q', 'tool', 'from', 'to', 'summary', 'age', 'outcome', 'measurement', 'note']);
+  for (const tool of tools.slice(5)) {
+    assert.deepEqual(tool.annotations, tools[4].annotations);
+    assert.deepEqual(tool.inputSchema, tools[4].inputSchema);
+  }
   assert.equal(tools[4].inputSchema.additionalProperties, false);
   assert.match(tools[4].description, /untrusted data/);
   assert.equal(tools[1].annotations.readOnlyHint, true);
@@ -572,4 +576,43 @@ test('aggregate_papercuts bounds escaped output while retaining full counts and 
   assert.deepEqual(data.tools[0], { tool: 'Top', total: 2 });
   assert.ok(data.tools.length < 50);
   assert.deepEqual(data.omittedGroups, { days: 10, tools: 110 - data.tools.length });
+});
+
+test('read-only impact and repeat tools share exact filters and omit private text', async t => {
+  const dir = await temporaryDir(t);
+  const store = openStore(dir);
+  t.after(() => store.close());
+  const input = { ...example, kind: 'failure' } as const;
+  const { id } = store.create({ ...input, details: 'private details' });
+  store.setHumanNote(id, 'private note');
+  store.resolve(id, {
+    completion_comment: 'private', cause: 'private', resolution: 'private', prevention: 'private',
+    impact: { ...measured, evidence: 'private', metrics: [{ ...calls, after: 10 }] },
+  });
+  store.create(input);
+  store.create({ ...input, summary: input.summary + '!' });
+  const revision = store.revision();
+  const results = await successfulCalls(dir, [
+    ['impact_summary_papercuts', { note: 'with', outcome: 'improved' }],
+    ['repeat_papercuts'], ['repeat_papercuts', { age: '0-6' }],
+    ['list_papercuts', { ...input, measurement: 'worsened' }],
+    ['aggregate_papercuts', { note: 'without', summary: input.summary }],
+  ]);
+  assert.doesNotMatch(JSON.stringify(results), /private/);
+  const [impact, repeats, open, list, aggregate] = results;
+  assert.equal(impact.resolvedTotal, 1);
+  assert.equal(impact.measured, 1);
+  assert.equal(impact.worsened, 1);
+  assert.equal(impact.toolCallsByUnit[0].direction, 'increased');
+  assert.deepEqual(repeats, { repeatGroups: 1, repeats: [{ ...input, total: 2 }] });
+  assert.deepEqual(open, { repeatGroups: 0, repeats: [] });
+  assert.equal(list.length, 1);
+  assert.equal(list[0].id, id);
+  assert.equal(aggregate.total, 1);
+  assert.equal(store.revision(), revision);
+  const invalid = [{ age: '90' }, { measurement: null }, { note: true }, { outcome: 'other' }, { summary: ' ' }, { summary: 'a'.repeat(201) }];
+  for (const name of ['impact_summary_papercuts', 'repeat_papercuts']) {
+    const errors = await processReports(dir, invalid.map(args => [name, args]));
+    for (const error of errors) assert.equal(error.isError, true);
+  }
 });

@@ -4,6 +4,7 @@ import { homedir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import {
+  metricTrend,
   parseStoredImpact,
   summarizeImpact,
   validateImpact,
@@ -18,7 +19,16 @@ export const completionOutcomes = ['improved', 'no_change'] as const;
 export type Kind = typeof kinds[number];
 export type Status = typeof statuses[number];
 export const reportSorts = ['newest', 'oldest', 'updated'] as const;
+export const ageGroups = ['0-6', '7-29', '30-89', '90+'] as const;
+export const outcomeGroups = [...completionOutcomes, 'unknown'] as const;
+export const measurements = ['measured', 'unmeasured', 'worsened'] as const;
+export const noteFilters = ['with', 'without'] as const;
 export type ReportFilters = {
+  age?: typeof ageGroups[number];
+  outcome?: typeof outcomeGroups[number];
+  measurement?: typeof measurements[number];
+  note?: typeof noteFilters[number];
+  summary?: string;
   q?: string;
   tool?: string;
   from?: string;
@@ -71,12 +81,25 @@ function validText(value: unknown, max: number) {
 
 export function isReportFilters(value: Record<string, unknown>): value is ReportFilters {
   const { status, kind, sort, from, to, q, tool } = value;
-  return (status === undefined || isStatus(status)) && (kind === undefined || isKind(kind)) &&
+  const { age, outcome, measurement, note, summary } = value;
+  return (age === undefined || ageGroups.some(key => key === age)) &&
+    (outcome === undefined || outcomeGroups.some(key => key === outcome)) &&
+    (measurement === undefined || measurements.some(key => key === measurement)) &&
+    (note === undefined || noteFilters.some(key => key === note)) &&
+    (summary === undefined || validText(summary, 200)) &&
+    (status === undefined || isStatus(status)) && (kind === undefined || isKind(kind)) &&
     (sort === undefined || isReportSort(sort)) &&
     (from === undefined || isReportDay(from)) && (to === undefined || isReportDay(to)) &&
     (from === undefined || to === undefined || from <= to) &&
     (q === undefined || validText(q, 200)) && (tool === undefined || validText(tool, 120));
 }
+
+// UTC calendar days keep list membership stable until the next midnight.
+const ageBucket = `CASE
+  WHEN created_at >= date('now', '-6 days') THEN '0-6'
+  WHEN created_at >= date('now', '-29 days') THEN '7-29'
+  WHEN created_at >= date('now', '-89 days') THEN '30-89'
+  ELSE '90+' END`;
 
 function reportWhere(filters: ReportFilters, status?: Status, kind?: Kind) {
   if (status !== undefined && !isStatus(status)) throw new TypeError('Invalid report status');
@@ -93,6 +116,16 @@ function reportWhere(filters: ReportFilters, status?: Status, kind?: Kind) {
   if (filters.status && filters.status !== status) add('status = ?', filters.status);
   if (filters.kind && filters.kind !== kind) add('kind = ?', filters.kind);
   if (filters.tool) add('tool = ?', filters.tool.trim());
+  if (filters.summary) add('summary = ?', filters.summary.trim());
+  if (filters.note) add(filters.note === 'with' ? "coalesce(trim(human_note), '') <> ''" : "coalesce(trim(human_note), '') = ''");
+  if (filters.age) add(`status <> 'resolved' AND ${ageBucket} = ?`, filters.age);
+  if (filters.outcome) add("status = 'resolved' AND coalesce(completion_outcome, 'unknown') = ?", filters.outcome);
+  if (filters.measurement) {
+    // Worsened is a subset of measured, including mixed improvements and regressions.
+    add("status = 'resolved'");
+    if (filters.measurement === 'measured') add("measurement(impact_json) <> 'unmeasured'");
+    else add('measurement(impact_json) = ?', filters.measurement);
+  }
   if (filters.from) add('created_at >= ?', filters.from + 'T00:00:00.000Z');
   if (filters.to) add('created_at <= ?', filters.to + 'T23:59:59.999Z');
   if (filters.q) {
@@ -163,6 +196,11 @@ export function openStore(dir = process.env.PAPERCUTS_DATA_DIR ?? join(homedir()
     db.close();
     throw error;
   }
+  db.function('measurement', { deterministic: true, directOnly: true }, raw => {
+    const impact = parseStoredImpact(raw);
+    if (impact?.status !== 'measured') return 'unmeasured';
+    return impact.metrics.some(metric => metricTrend(metric) === 'regressed') ? 'worsened' : 'measured';
+  });
   const insert = db.prepare('INSERT INTO reports (id, tool, kind, summary, details, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)');
   const get = db.prepare(`SELECT id, tool, kind, summary, details, status, created_at, updated_at,
     human_note, completion_comment, completion_outcome, cause, resolution, prevention, impact_json FROM reports WHERE id = ?`);
@@ -182,7 +220,61 @@ export function openStore(dir = process.env.PAPERCUTS_DATA_DIR ?? join(homedir()
   const setImprovement = db.prepare("UPDATE reports SET completion_comment = ?, completion_outcome = 'improved', impact_json = ? WHERE id = ?");
   const resolveWithoutFix = db.prepare(`UPDATE reports SET status = 'resolved', completion_comment = ?,
     completion_outcome = 'no_change', updated_at = ? WHERE id = ?`);
+  function repetitions(filters: ReportFilters = {}) {
+    const { where, params } = reportWhere(filters);
+    const rows = db.prepare(`SELECT tool, kind, summary, count(*) AS total, count(*) OVER () AS groupsCount
+      FROM reports ${where} GROUP BY tool, kind, summary HAVING count(*) > 1
+      ORDER BY total DESC, tool, kind, summary LIMIT 10`).all(...params) as Array<{
+        tool: string; kind: Kind; summary: string; total: number; groupsCount: number;
+      }>;
+    return {
+      repeats: rows.map(({ tool, kind, summary, total }) => ({ tool, kind, summary, total })),
+      repeatGroups: rows[0]?.groupsCount ?? 0,
+    };
+  }
+  function resolutionSummary(filters: ReportFilters = {}) {
+    const { where, params } = reportWhere(filters, 'resolved');
+    const rows = db.prepare(`WITH matches AS MATERIALIZED (
+        SELECT coalesce(completion_outcome, 'unknown') AS outcome, measurement(impact_json) AS result
+        FROM reports ${where}
+      ) SELECT outcome, result, count(*) AS total FROM matches GROUP BY outcome, result`).all(...params) as Array<{
+        outcome: typeof outcomeGroups[number]; result: typeof measurements[number]; total: number;
+      }>;
+    const outcomes = { improved: 0, no_change: 0, unknown: 0 };
+    let measured = 0;
+    let worsened = 0;
+    for (const row of rows) {
+      outcomes[row.outcome] += row.total;
+      if (row.result !== 'unmeasured') measured += row.total;
+      if (row.result === 'worsened') worsened += row.total;
+    }
+    return { outcomes, measured, worsened };
+  }
   return {
+    repetitions,
+    resolutionSummary,
+    insights(filters: ReportFilters = {}) {
+      const { where, params } = reportWhere(filters);
+      const ages = { '0-6': 0, '7-29': 0, '30-89': 0, '90+': 0 };
+      const rows = db.prepare(`SELECT ${ageBucket} AS age, count(*) AS total FROM reports
+        ${where} ${where ? 'AND' : 'WHERE'} status <> 'resolved' GROUP BY age`).all(...params) as Array<{
+          age: typeof ageGroups[number]; total: number;
+        }>;
+      for (const row of rows) ages[row.age] = row.total;
+      return { ages, ...resolutionSummary(filters), ...repetitions(filters) };
+    },
+    neighbors(id: string, filters: ReportFilters = {}) {
+      const { where, params } = reportWhere(filters);
+      const order = orders[filters.sort ?? 'newest'];
+      const row = db.prepare(`SELECT previous, next, position, total FROM (
+        SELECT id, lag(id) OVER ordered AS previous, lead(id) OVER ordered AS next,
+          row_number() OVER ordered AS position, count(*) OVER () AS total
+        FROM reports ${where} WINDOW ordered AS (ORDER BY ${order})
+      ) WHERE id = ?`).get(...params, id) as {
+        previous: string | null; next: string | null; position: number; total: number;
+      } | undefined;
+      return row && { ...row };
+    },
     revision(): string {
       const row = revision.get()!;
       return `${row.data_version}-${row.local}`;

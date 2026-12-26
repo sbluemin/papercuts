@@ -17,6 +17,7 @@ import type { AddressInfo } from 'node:net';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { IMPACT_MAX_DECIMALS, metricSpecs, metricTrend, roundMetric, type ImpactCategory, type ImpactMetric, type ImpactSummary, type MetricTrend, type UnitReductionSummary } from './impact.ts';
+import { analysis, analysisStyles } from './analysis.ts';
 import { chartStyles, charts, comparison } from './charts.ts';
 import { isReportFilters, type ReportFilters, isKind, isReportId, isStatus, kinds, openStore, statuses, type Kind, type Report, type Status, type Store } from './store.ts';
 
@@ -55,14 +56,14 @@ const when = (iso: string) => {
 
 // ---------- views ----------
 
-type ListView = ReportFilters & { page: number };
+type ListView = ReportFilters & { page: number; mode?: 'analysis' };
 
 function listQuery(view: ListView): string {
   const { status, kind, page } = view;
   const q = new URLSearchParams();
   if (status) q.set('status', status);
   if (kind) q.set('kind', kind);
-  for (const key of ['q', 'tool', 'from', 'to', 'sort'] as const) {
+  for (const key of ['q', 'tool', 'from', 'to', 'sort', 'mode', 'age', 'measurement', 'outcome', 'note', 'summary'] as const) {
     if (view[key]) q.set(key, view[key]);
   }
   if (page > 1) q.set('page', String(page));
@@ -82,15 +83,41 @@ function kindMark(kind: Kind): string {
   return `<span class="kind" data-kind="${kind}"><svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24"><path d="${kindPaths[kind]}"/></svg>${kindLabel[kind]}</span>`;
 }
 
+function controls(view: ListView) {
+  const href = (patch: Partial<ListView>) => '/' + esc(listQuery({ ...view, ...patch, page: 1 }));
+  const labels = { status: 'Status', kind: 'Kind', q: 'Search', tool: 'Tool', from: 'From', to: 'Through',
+    age: 'Open days', outcome: 'Outcome', measurement: 'Impact', note: 'Note', summary: 'Exact summary' };
+  const active = (Object.keys(labels) as (keyof typeof labels)[]).map(key => {
+    const value = view[key];
+    if (!value) return '';
+    const label = labels[key] + ' · ' + (key === 'outcome' ? value.replace('_', ' ') : value);
+    return `<a href="${href({ [key]: undefined })}" aria-label="Remove ${text(label)}">${text(label)} <span aria-hidden="true">×</span></a>`;
+  }).join('');
+  const now = Date.now();
+  const day = (offset: number) => new Date(now - offset * 86400000).toISOString().slice(0, 10);
+  const ranges = [1, 7, 30].map(n =>
+    `<a href="${href({ from: day(n - 1), to: day(0) })}">${n === 1 ? 'Today' : 'Last ' + n + ' days'}</a>`).join('');
+  return `<div class="workbench">
+<nav class="modes" aria-label="Report view"><a href="${href({ mode: undefined })}"${!view.mode ? ' aria-current="page"' : ''}>Explore</a><a href="${href({ mode: 'analysis' })}"${view.mode ? ' aria-current="page"' : ''}>Analysis</a></nav>
+<nav class="ranges" aria-label="Quick dates in UTC">${ranges}</nav>
+<a class="export" download href="/summary.json${esc(listQuery({ ...view, mode: undefined, page: 1 }))}">Download JSON ↓</a>
+</div>${active ? `<nav class="applied" aria-label="Active filters">${active}</nav>` : ''}`;
+}
+
 function explorer(view: ListView, tools: string[]) {
   const option = (value: string, label: string, selected?: string) =>
     `<option value="${text(value)}"${selected === value ? ' selected' : ''}>${text(label)}</option>`;
   if (view.tool && !tools.includes(view.tool)) tools.unshift(view.tool);
   return `<form class="explorer" action="/" method="get" role="search">
+${['mode', 'age', 'measurement', 'outcome', 'summary'].map(key => {
+  const value = view[key as keyof ListView];
+  return value ? `<input type="hidden" name="${key}" value="${esc(value)}">` : '';
+}).join('')}
 ${view.status ? `<input type="hidden" name="status" value="${view.status}">` : ''}
 ${view.kind ? `<input type="hidden" name="kind" value="${view.kind}">` : ''}
 <label>Search<input type="search" name="q" placeholder="Summary, tool or report ID" value="${text(view.q ?? '')}" pattern=".{0,200}"></label>
 <label>Tool<select name="tool"><option value="">All tools</option>${tools.map(t => option(t, t, view.tool)).join('')}</select></label>
+<label>Human note<select name="note"><option value="">Any</option>${option('with','With note',view.note)}${option('without','No note',view.note)}</select></label>
 <label>Sort by<select name="sort"><option value="">Newest first</option>${option('oldest','Oldest first',view.sort)}${option('updated','Recently updated',view.sort)}</select></label>
 <label>From (UTC)<input type="date" name="from" value="${view.from ?? ''}"></label>
 <label>Through (UTC)<input type="date" name="to" value="${view.to ?? ''}"></label>
@@ -302,8 +329,18 @@ function idMark(id: string, shown: string, tag: 'span' | 'dd'): string {
 }
 
 function renderList(store: Store, view: ListView, dataLabel: string): string {
-  const { status, kind, page, ...criteria } = view;
-  const narrowed = !!(criteria.q || criteria.tool || criteria.from || criteria.to);
+  const { status, kind, page, mode, ...criteria } = view;
+  const narrowed = !!(criteria.q || criteria.tool || criteria.from || criteria.to || criteria.note || criteria.age || criteria.outcome || criteria.measurement || criteria.summary);
+  const counts = store.counts(criteria);
+  const header = `<div id="facets">${filters(view, counts)}</div>${explorer(view, store.tools())}`;
+  if (mode) {
+    const panel = analysis(store.insights(view), patch => {
+      // Measured includes regressions. Keep the narrower scope when drilling into its count.
+      const measurement = view.measurement === 'worsened' ? 'worsened' : patch.measurement ?? view.measurement;
+      return '/' + listQuery({ ...view, ...patch, measurement, mode: undefined, page: 1 });
+    });
+    return shell('Papercuts analysis', `${header}<div id="results">${controls(view)}${panel}</div>`, dataLabel);
+  }
   const rows = store.list(PAGE_SIZE + 1, (page - 1) * PAGE_SIZE, status, kind, criteria);
   const hasMore = rows.length > PAGE_SIZE && page < MAX_PAGE;
   const query = esc(listQuery(view));
@@ -328,16 +365,25 @@ function renderList(store: Store, view: ListView, dataLabel: string): string {
   const pager = page > 1 || hasMore
     ? `<nav class="pager" aria-label="Pages">${page > 1 ? `<a href="${pageHref(page - 1)}" rel="prev">${view.sort ? 'Previous' : 'Newer'}</a>` : '<span></span>'}<span class="page-num">Page ${page}</span>${hasMore ? `<a href="${pageHref(page + 1)}" rel="next">${view.sort ? 'Next' : 'Older'}</a>` : '<span></span>'}</nav>`
     : '';
-  const counts = store.counts(criteria);
   // The tool-call summary stays off the brand-new empty screen and later pages.
   const summary = page === 1 && counts.some(row => row.total > 0) ? impactSummary(store.impactSummary(kind, criteria), kind, status, narrowed) : '';
   const overview = page === 1 ? charts(store.aggregate(view), tool => '/' + listQuery({ ...view, page: 1, tool })) : '';
-  const body = `<div id="facets">${filters(view, counts)}</div>${explorer(view, store.tools())}
-<div id="results">${overview}${summary ? '<a class="jump" href="#impact-summary-h">View impact summary ↓</a>' : ''}${content}${pager}${summary}</div>`;
+  const body = `${header}<div id="results">${controls(view)}${overview}${summary ? '<a class="jump" href="#impact-summary-h">View impact summary ↓</a>' : ''}${content}${pager}${summary}</div>`;
   return shell('Papercuts reports', body, dataLabel);
 }
 
-function renderDetail(r: Report, csrf: string, saved: Status | 'note' | null, dataLabel: string, query: string): string {
+function adjacent(store: Store, id: string, view: ListView) {
+  const row = store.neighbors(id, view);
+  const link = (target: string | null, position: number, label: string) => {
+    const page = Math.ceil(position / PAGE_SIZE);
+    return target && isReportId(target) && page <= MAX_PAGE
+      ? `<a href="/reports/${target}${esc(listQuery({ ...view, page }))}">${label}</a>` : '';
+  };
+  return `<nav class="adjacent" aria-label="Matching reports">${row && row.total > 1 ?
+    `${link(row.previous, row.position - 1, 'Previous report')}<span>${row.position} of ${row.total}</span>${link(row.next, row.position + 1, 'Next report')}` : ''}</nav>`;
+}
+
+function renderDetail(r: Report, csrf: string, saved: Status | 'note' | null, dataLabel: string, query: string, navigation: string): string {
   const suffix = esc(query);
   const st: Status = isStatus(r.status) ? r.status : 'new';
   const shown = r.details === null ? null : clean(r.details);
@@ -364,7 +410,7 @@ function renderDetail(r: Report, csrf: string, saved: Status | 'note' | null, da
   const buttons = statuses.map(s => s === st
     ? `<button type="button" disabled aria-current="true" class="status-current" data-status="${s}">${esc(statusLabel[s])}</button>`
     : `<button type="submit" name="status" value="${s}" data-status="${s}">${s === 'resolved' ? 'Mark resolved' : s === 'reviewing' ? 'Start reviewing' : 'Reopen as new'}</button>`).join('');
-  const body = `<nav class="back" aria-label="Back"><a href="/${suffix}">${query ? 'Back to reports' : 'All reports'}</a></nav>
+  const body = `<div class="detail-nav"><nav class="back" aria-label="Back"><a href="/${suffix}">${query ? 'Back to reports' : 'All reports'}</a></nav>${navigation}</div>
 ${saved === 'note' ? `<p class="banner" role="status">${r.human_note ? 'Note saved.' : 'Note cleared.'}</p>` : saved === st ? `<p class="banner" role="status" data-status="${saved}">Status changed to ${esc(statusLabel[saved])}.</p>` : ''}
 <article>
 <header class="detail-head">
@@ -592,9 +638,24 @@ main{padding-top:.9rem;padding-bottom:2.5rem}
 .kinds ul{grid-template-columns:repeat(2,auto);justify-content:start;column-gap:2rem}
 }
 ${chartStyles}
+${analysisStyles}
+.workbench,.modes,.ranges,.applied,.detail-nav,.adjacent{display:flex;align-items:center;flex-wrap:wrap;gap:.35rem 1rem;font-size:.85rem}
+.workbench,.detail-nav{justify-content:space-between;padding:.75rem 0}
+.detail-nav .back{margin:0}
+.adjacent span,.ranges{color:var(--muted);font-variant-numeric:tabular-nums}
+.workbench a,.applied a,.adjacent a{display:inline-flex;align-items:center;min-height:2rem;text-decoration:none}
+.workbench a:hover,.adjacent a:hover{text-decoration:underline}
+.modes{gap:0;background:var(--surface);border-radius:6px}
+.modes a{padding:0 .9rem;border-radius:6px;font-weight:600}
+.modes [aria-current]{background:var(--ink);color:var(--bg)}
+.export{font-weight:500}
+.applied{gap:.4rem;padding-bottom:.75rem}
+.applied a{display:block;padding:.28rem .65rem;background:var(--surface);border:1px solid var(--hairline);border-radius:1rem;overflow-wrap:anywhere;max-width:100%}
+.applied a:hover{border-color:var(--muted)}
+@media(max-width:43rem){.ranges{order:3;width:100%}.workbench{column-gap:.35rem}.modes a{padding:0 .55rem}}
 .wrap:has(.explorer){max-width:72rem}
 .wrap:has(.explorer) main{padding-top:.5rem}
-.explorer{display:grid;grid-template-columns:minmax(13rem,2fr) minmax(8rem,1.2fr) 9.5rem repeat(2,9rem) auto auto;gap:.7rem;align-items:end;padding:1rem 0;border-bottom:1px solid var(--hairline);font-size:.83rem}
+.explorer{display:grid;grid-template-columns:minmax(10rem,2fr) minmax(7rem,1.2fr) 7rem 9rem repeat(2,9rem) auto auto;gap:.7rem;align-items:end;padding:1rem 0;border-bottom:1px solid var(--hairline);font-size:.83rem}
 .explorer label{min-width:0;font-weight:500;color:var(--muted)}
 .explorer input,.explorer select{display:block;width:100%;min-width:0;height:2.6rem;margin-top:.2rem;background:var(--bg);color:var(--ink);border:1px solid var(--hairline-strong);border-radius:5px;padding:0 .5rem;font:400 .9rem var(--sans)}
 .explorer a,.explorer button{display:grid;place-items:center;min-height:2.6rem}
@@ -603,8 +664,8 @@ ${chartStyles}
 .jump{display:block;width:fit-content;margin:.65rem 0 0 auto;font-size:.8rem;color:var(--muted)}
 #impact-summary-h{scroll-margin:1rem}
 .age{font-variant-numeric:tabular-nums}
-@media(max-width:62rem){.explorer{grid-template-columns:repeat(4,minmax(0,1fr))}.explorer label:first-child{grid-column:span 2}}
-@media(max-width:43rem){.explorer{grid-template-columns:repeat(2,minmax(0,1fr))}.explorer input,.explorer select{font-size:1rem;padding:0 .25rem}}
+@media(max-width:67rem){.explorer{grid-template-columns:repeat(5,minmax(0,1fr))}.explorer label:first-of-type{grid-column:span 2}.explorer button{grid-column:span 2}}
+@media(max-width:43rem){.explorer{grid-template-columns:repeat(2,minmax(0,1fr))}.explorer label:nth-of-type(4){grid-column:span 2}.explorer button{grid-column:auto}.explorer input,.explorer select{font-size:1rem;padding:0 .25rem}}
 @media (prefers-reduced-motion:reduce){*{transition:none!important}}
 `;
 
@@ -697,7 +758,7 @@ export async function startDashboard(options: DashboardOptions): Promise<Dashboa
       return send(req, res, 200, faviconIco, 'image/x-icon', { 'Cache-Control': 'no-cache' });
     }
 
-    if (path === '/' && method !== 'GET' && method !== 'HEAD') {
+    if ((path === '/' || path === '/summary.json') && method !== 'GET' && method !== 'HEAD') {
       return fail(req, res, 405, 'Method not allowed', 'This address only supports reading.', { Allow: 'GET, HEAD' });
     }
 
@@ -710,12 +771,19 @@ export async function startDashboard(options: DashboardOptions): Promise<Dashboa
     const page = pageParam ? Number(pageParam) : 1;
     if (page > MAX_PAGE) return fail(req, res, 400, 'Unknown page', 'That page is out of range.');
     const param = (key: string) => url.searchParams.get(key)?.trim() || undefined;
-    const criteria = { q: param('q'), tool: param('tool'), from: param('from'), to: param('to'), sort: param('sort') };
+    const criteria = { q: param('q'), tool: param('tool'), from: param('from'), to: param('to'), sort: param('sort'),
+      age: param('age'), outcome: param('outcome'), measurement: param('measurement'), note: param('note'), summary: param('summary') };
     if (!isReportFilters(criteria)) return fail(req, res, 400, 'Invalid filters', 'Check the search length, tool, sort order and UTC date range.');
-    const view = { status, kind, page, ...criteria };
+    const filters = { status, kind, ...criteria };
+    const view: ListView = { ...filters, page, mode: param('mode') === 'analysis' ? 'analysis' : undefined };
+    if (path === '/summary.json') {
+      const payload = { filters, aggregate: store.aggregate(filters), insights: store.insights(filters), impact: store.impactSummary(undefined, filters) };
+      return send(req, res, 200, JSON.stringify(payload, null, 2), 'application/json; charset=utf-8',
+        { 'Content-Disposition': 'attachment; filename="papercuts-summary.json"' });
+    }
     // Sample before rendering so a concurrent commit can never be missed by the next poll.
     if (method === 'GET' && (path === '/' || (reportMatch && !reportMatch[2] && isReportId(reportMatch[1])))) {
-      const revision = `${instance}-${store.revision()}`;
+      const revision = `${instance}-${store.revision()}-${Math.floor(Date.now() / 86400000)}`;
       res.setHeader('Papercuts-Revision', revision);
       if (req.headers['papercuts-revision'] === revision) {
         res.writeHead(204, securityHeaders);
@@ -732,7 +800,7 @@ export async function startDashboard(options: DashboardOptions): Promise<Dashboa
         const report = store.get(id);
         if (!report) return fail(req, res, 404, 'Report not found', 'No report has that ID. It may belong to a different database.');
         const savedParam = url.searchParams.get('saved');
-        return send(req, res, 200, renderDetail(report, csrf, savedParam === 'note' || isStatus(savedParam) ? savedParam : null, dataLabel, listQuery(view)));
+        return send(req, res, 200, renderDetail(report, csrf, savedParam === 'note' || isStatus(savedParam) ? savedParam : null, dataLabel, listQuery(view), adjacent(store, id, view)));
       }
       if (method !== 'POST') return fail(req, res, 405, 'Method not allowed', 'Use the form on the report page.', { Allow: 'POST' });
       // Cross-site state change protection: same-origin Origin, Fetch Metadata, form content type, token.

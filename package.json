@@ -1,6 +1,6 @@
 {
   "name": "papercuts",
-  "version": "0.10.0",
+  "version": "0.11.0",
   "private": true,
   "type": "module",
   "engines": {
@@ -8,7 +8,7 @@
   },
   "scripts": {
     "test": "node --test",
-    "test:browser": "node --test browser-tests/dashboard.ts",
+    "test:browser": "node --test browser-tests/*.ts",
     "dashboard": "node src/dashboard.ts",
     "mcp": "node src/mcp.ts"
   },
