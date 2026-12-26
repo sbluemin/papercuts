@@ -70,6 +70,8 @@ This starts the local dashboard from the installed plugin (no `git clone` or `np
 
 With JavaScript enabled, the visible dashboard checks the local database every second and when you return to the tab. New reports, counts, page links, status and resolution changes appear in place. If updates pause, the dashboard shows a warning and retries automatically.
 
+Click a report ID in the list or on the report page to copy its full `PC-…` receipt. A short confirmation appears next to the ID. Copying never opens the report. If the browser blocks the clipboard, the report page selects the ID so you can copy it yourself.
+
 When you save a note or change status, the result appears next to the controls. A failed save leaves your draft available to retry. If a note changes elsewhere while you type, review the latest note above your draft before replacing it. With JavaScript disabled, refresh to see external changes. Forms still work through normal page navigation.
 
 After upgrading from 0.6.0, run `/papercuts:dashboard` to open the new dashboard. Reload any tabs still displaying the old version once to enable automatic updates.

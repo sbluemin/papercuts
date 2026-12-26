@@ -16,13 +16,111 @@ function feedback(section, state, message) {
   output.textContent = message;
 }
 
+// Server views mark report IDs; each poll enhances its copy the same way so unchanged views compare equal.
+function enhance(root) {
+  for (const mark of root.querySelectorAll('[data-copy-id]')) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'copy-id';
+    button.dataset.copyId = mark.dataset.copyId;
+    button.title = 'Copy full report ID';
+    button.setAttribute('aria-label', 'Copy report ID ' + mark.dataset.copyId);
+    button.textContent = mark.textContent;
+    mark.removeAttribute('data-copy-id');
+    mark.removeAttribute('title');
+    mark.replaceChildren(button);
+  }
+  return root;
+}
+
+const toast = document.createElement('div');
+toast.id = 'copy-toast';
+toast.setAttribute('role', 'status');
+document.body.append(toast);
+let toastTimer;
+
+function hideToast() {
+  clearTimeout(toastTimer);
+  delete toast.dataset.state;
+  toast.replaceChildren();
+}
+
+// Show the receipt beside the ID that was pressed, never on top of it.
+function announce(button, state, message, id) {
+  clearTimeout(toastTimer);
+  toast.replaceChildren(message);
+  if (id) {
+    const code = document.createElement('span');
+    code.className = 'id';
+    code.textContent = id;
+    toast.append(' ', code);
+  }
+  const anchor = button.getBoundingClientRect();
+  const box = toast.getBoundingClientRect();
+  const gap = 6;
+  const top = anchor.top - box.height - gap >= gap ? anchor.top - box.height - gap : anchor.bottom + gap;
+  const left = Math.min(Math.max(gap, anchor.left + anchor.width / 2 - box.width / 2), innerWidth - box.width - gap);
+  toast.style.top = scrollY + top + 'px';
+  toast.style.left = scrollX + left + 'px';
+  toast.dataset.state = state;
+  toastTimer = setTimeout(hideToast, state === 'error' ? 4000 : 1800);
+}
+
+// Fallback for browsers that refuse the async clipboard API on this page.
+function copyWithSelection(value) {
+  const field = document.createElement('textarea');
+  field.value = value;
+  field.setAttribute('readonly', '');
+  field.className = 'sr-only';
+  document.body.append(field);
+  field.select();
+  try {
+    return document.execCommand('copy');
+  } finally {
+    field.remove();
+  }
+}
+
+async function copyId(button) {
+  const id = button.dataset.copyId;
+  let copied = false;
+  try {
+    await navigator.clipboard.writeText(id);
+    copied = true;
+  } catch {
+    try { copied = copyWithSelection(id); } catch {}
+  }
+  button.focus({ preventScroll: true });
+  if (copied) return announce(button, 'copied', 'Copied', id);
+  // The detail view shows the full ID: select it so the person can copy it themselves.
+  // The list shows only its start, so point to the report instead.
+  if (!button.closest('.facts')) return announce(button, 'error', 'Could not copy. Open the report to copy its full ID.');
+  const range = document.createRange();
+  range.selectNodeContents(button);
+  getSelection().removeAllRanges();
+  getSelection().addRange(range);
+  announce(button, 'error', 'Could not copy automatically. The ID is selected: press Ctrl+C or ⌘C.');
+}
+
+// The ID sits beside the report link, never inside it: copying must not open the report.
+main.addEventListener('click', event => {
+  const button = event.target.closest('button.copy-id');
+  if (!button) return;
+  event.preventDefault();
+  event.stopPropagation();
+  copyId(button);
+});
+
 function syncList(next) {
   if (main.isEqualNode(next)) return;
-  const focused = document.activeElement.closest('a')?.href;
+  const active = document.activeElement;
+  const link = active.closest('a')?.href;
+  const copy = active.closest('button.copy-id')?.dataset.copyId;
   main.replaceChildren(...next.childNodes);
-  if (focused) {
-    Array.from(main.querySelectorAll('a')).find(link => link.href === focused)?.focus({ preventScroll: true });
-  }
+  const target = link ? Array.from(main.querySelectorAll('a')).find(a => a.href === link)
+    : copy ? Array.from(main.querySelectorAll('button.copy-id')).find(b => b.dataset.copyId === copy)
+    : null;
+  target?.focus({ preventScroll: true });
 }
 
 function syncDetail(next, receipt) {
@@ -98,7 +196,7 @@ async function refresh() {
     if (response.status !== 204) {
       const page = new DOMParser().parseFromString(await response.text(), 'text/html');
       if (request.signal.aborted) return;
-      const next = page.querySelector('main');
+      const next = enhance(page.querySelector('main'));
       if (note) syncDetail(next, receipt);
       else syncList(next);
       receipt = undefined;
@@ -157,6 +255,8 @@ async function save(event) {
     note.readOnly = false;
   }
 }
+
+enhance(main);
 
 if (note) {
   for (const section of ['.status-bar', '.human-note']) {
