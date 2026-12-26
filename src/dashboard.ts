@@ -1,3 +1,4 @@
+import { reviewCss } from './review.ts';
 import { trends, trendCss } from './trends.ts';
 import { inboxCss } from './inbox.ts';
 // Papercuts local dashboard: a loopback-only web UI over the shared report store.
@@ -29,7 +30,8 @@ const MAX_PAGE = 1000;
 const MAX_BODY = 1024;
 const MAX_NOTE = 200;
 const MAX_DETAILS_SHOWN = 20_000;
-const client = readFileSync(new URL('./dashboard-client.js', import.meta.url));
+const client = ['review-client.js', 'dashboard-client.js']
+  .map(file => readFileSync(new URL(file, import.meta.url), 'utf8')).join('\n');
 const HOST = '127.0.0.1';
 
 export type DashboardOptions = {
@@ -65,7 +67,7 @@ function listQuery(view: ListView): string {
   const q = new URLSearchParams();
   if (status) q.set('status', status);
   if (kind) q.set('kind', kind);
-  for (const key of ['q', 'tool', 'from', 'to', 'sort', 'mode', 'age', 'measurement', 'outcome', 'note', 'summary', 'open', 'metric', 'unit'] as const) {
+  for (const key of ['q', 'tool', 'from', 'to', 'sort', 'mode', 'age', 'measurement', 'outcome', 'note', 'summary', 'open', 'metric', 'unit', 'queue'] as const) {
     if (view[key]) q.set(key, view[key]);
   }
   if (page > 1) q.set('page', String(page));
@@ -88,7 +90,7 @@ function kindMark(kind: Kind): string {
 function controls(view: ListView) {
   const href = (patch: Partial<ListView>) => '/' + esc(listQuery({ ...view, ...patch, page: 1 }));
   const labels = { status: 'Status', kind: 'Kind', q: 'Search', tool: 'Tool', from: 'From', to: 'Through',
-    age: 'Open days', outcome: 'Outcome', measurement: 'Impact', note: 'Note', summary: 'Exact summary', open: 'Open', metric: 'Metric', unit: 'Unit' };
+    age: 'Open days', outcome: 'Outcome', measurement: 'Impact', note: 'Note', summary: 'Exact summary', open: 'Open', metric: 'Metric', unit: 'Unit', queue: 'Queue' };
   const active = (Object.keys(labels) as (keyof typeof labels)[]).map(key => {
     const value = view[key];
     if (!value || (view.mode === 'trends' && (key === 'from' || key === 'to'))) return '';
@@ -111,7 +113,7 @@ function explorer(view: ListView, tools: string[]) {
     `<option value="${text(value)}"${selected === value ? ' selected' : ''}>${text(label)}</option>`;
   if (view.tool && !tools.includes(view.tool)) tools.unshift(view.tool);
   return `<form class="explorer" action="/" method="get" role="search">
-${['mode', 'age', 'measurement', 'outcome', 'summary', 'open', 'metric', 'unit'].map(key => {
+${['mode', 'age', 'measurement', 'outcome', 'summary', 'open', 'metric', 'unit', 'queue'].map(key => {
   const value = view[key as keyof ListView];
   return value ? `<input type="hidden" name="${key}" value="${esc(value)}">` : '';
 }).join('')}
@@ -366,7 +368,7 @@ function periodComparison(store: Store, view: ListView) {
 
 function renderList(store: Store, view: ListView, dataLabel: string): string {
   const { status, kind, page, mode, ...criteria } = view;
-  const narrowed = !!(criteria.q || criteria.tool || criteria.from || criteria.to || criteria.note || criteria.age || criteria.outcome || criteria.measurement || criteria.summary || criteria.metric || criteria.unit || criteria.open);
+  const narrowed = !!(criteria.q || criteria.tool || criteria.from || criteria.to || criteria.note || criteria.age || criteria.outcome || criteria.measurement || criteria.summary || criteria.metric || criteria.unit || criteria.open || criteria.queue);
   const counts = store.counts(criteria);
   const header = `<details class="refine" open><summary>Search &amp; filters</summary><div id="facets">${filters(view, counts)}</div>${explorer(view, store.tools())}</details>`;
   if (mode === 'trends') {
@@ -408,11 +410,21 @@ function renderList(store: Store, view: ListView, dataLabel: string): string {
   const summary = page === 1 && counts.some(row => row.total > 0) ? impactSummary(store.impactSummary(kind, criteria), kind, status, narrowed) : '';
   const overview = page === 1 ? charts(store.aggregate(view), tool => '/' + listQuery({ ...view, page: 1, tool })) : '';
   const total = counts.reduce((n, row) => (!status || row.status === status) && (!kind || row.kind === kind) ? n + row.total : n, 0);
+  const queues = store.queues(view);
+  const names = { untriaged: 'New without notes', followup: 'Open with notes', stale: 'Idle for 7+ days' };
+  const links = (Object.keys(names) as (keyof typeof names)[]).map(queue => {
+    const target = listQuery({ ...view, page: 1, queue });
+    return `<a href="/${esc(target)}"${view.queue === queue ? ' aria-current="page"' : ''}><strong>${queues[queue]}</strong> ${names[queue]}</a>`;
+  }).join('');
   const start = (page - 1) * PAGE_SIZE;
   const body = `${header}<div id="results">${controls(view)}
+<details class="reviewQueues"${view.queue ? " open" : ""}><summary>Review queues</summary>
+<nav aria-label="Review queues">${links}</nav>
+<div class="savedViews" hidden><button class="saveView">Save this view</button></div><p class="viewHint"></p></details>
 <div class="queueBar"><h1>Reports <small>${rows.length && total > PAGE_SIZE ? (start+1)+'–'+Math.min(start+PAGE_SIZE,total)+' of ' : ''}${total}</small></h1>
 <button class="density" hidden aria-pressed="false">Compact</button>
 ${overview ? '<a href="#overview">Overview ↓</a>' : ''}</div>
+<p class="reviewReceipt" role="status"></p>
 <div class="desk"><div class="queue">${content}${pager}</div>
 <aside id="preview" aria-label="Report preview" class="inspector" hidden>
 <div class="previewNav"><button class="prevPeek" aria-label="Previous preview">↑</button><span></span><button class="nextPeek" aria-label="Next preview">↓</button><button class="closePeek">Close</button></div>
@@ -719,6 +731,7 @@ ${analysisStyles}
 [hidden]{display:none!important}
 ${inboxCss}
 ${trendCss}
+${reviewCss}
 .periodHead,.periodHead nav{display:flex;align-items:center;justify-content:space-between;gap:.5rem 1rem;flex-wrap:wrap}
 .periodHead{margin-top:.6rem}
 .periodHead h1{font-size:clamp(1.5rem,3vw,2rem);letter-spacing:-.03em}
@@ -805,7 +818,7 @@ export async function startDashboard(options: DashboardOptions): Promise<Dashboa
     const method = req.method ?? 'GET';
     const url = new URL(req.url ?? '/', `http://${host}`);
     const path = url.pathname;
-    const reportMatch = /^\/reports\/([^/]+)(\/status|\/note)?$/.exec(path);
+    const reportMatch = /^\/reports\/([^/]+)(\/status|\/note|\/review)?$/.exec(path);
 
     if (path === '/assets/dashboard.js') {
       if (method !== 'GET' && method !== 'HEAD') return fail(req, res, 405, 'Method not allowed', 'This address only supports reading.', { Allow: 'GET, HEAD' });
@@ -839,7 +852,7 @@ export async function startDashboard(options: DashboardOptions): Promise<Dashboa
     const param = (key: string) => url.searchParams.get(key)?.trim() || undefined;
     const criteria = { q: param('q'), tool: param('tool'), from: param('from'), to: param('to'), sort: param('sort'),
       age: param('age'), outcome: param('outcome'), measurement: param('measurement'), note: param('note'), summary: param('summary'),
-      open: param('open'), metric: param('metric'), unit: param('unit') };
+      open: param('open'), metric: param('metric'), unit: param('unit'), queue: param('queue') };
     if (!isReportFilters(criteria)) return fail(req, res, 400, 'Invalid filters', 'Check the search length, tool, sort order and UTC date range.');
     const filters = { status, kind, ...criteria };
     const mode = param('mode');
@@ -891,12 +904,29 @@ export async function startDashboard(options: DashboardOptions): Promise<Dashboa
       if (!/^application\/x-www-form-urlencoded(?:\s*;|$)/i.test(req.headers['content-type'] ?? '')) return fail(req, res, 415, 'Unsupported request', 'Use the form on the report page.');
       const declared = Number(req.headers['content-length'] ?? 0);
       // A form-encoded Unicode code point can take up to 12 bytes, plus the token and keys.
-      const maxBody = action === '/note' ? MAX_NOTE * 12 + 128 : MAX_BODY;
+      const maxBody = action === '/review' ? MAX_NOTE * 24 + 512 : action === '/note' ? MAX_NOTE * 12 + 128 : MAX_BODY;
       const raw = Number.isFinite(declared) && declared <= maxBody ? await readBody(req, maxBody) : null;
       if (raw === null) return fail(req, res, 413, 'Request too large', 'Use the form on the report page.', { Connection: 'close' });
       const form = new URLSearchParams(raw);
       const token = form.get('csrf');
       if (token === null || !sameToken(token, csrf)) return refuse('The page was out of date.');
+      if (action === '/review') {
+        const status = form.get('status');
+        const priorStatus = form.get('priorStatus');
+        const updated_at = form.get('updated');
+        const note = form.get('note');
+        const priorNote = form.get('priorNote');
+        if (!isStatus(status) || !isStatus(priorStatus) || !updated_at || priorNote === null || note === null ||
+            form.getAll('note').length !== 1 || /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/u.test(note) || [...note].length > MAX_NOTE) {
+          return fail(req, res, 400, 'Invalid review', 'Check the status and use one line of up to 200 characters.');
+        }
+        const result = store.review(id, { updated_at, status: priorStatus, human_note: priorNote || null },
+          { status, human_note: note.trim() || null });
+        if (result === 'conflict') return fail(req, res, 409, 'Review changed', 'Reload before saving.');
+        if (result === 'missing') return fail(req, res, 404, 'Report not found', 'No review was saved.');
+        res.writeHead(204, securityHeaders);
+        return void res.end();
+      }
       const query = new URLSearchParams(listQuery(view));
       let changed: boolean;
       if (action === '/note') {

@@ -78,6 +78,10 @@ Use **Apply** to search summaries, human notes, tools and receipt IDs, narrow by
 
 Switch between **Explore** and **Analysis** with the same filters. Select an age range, outcome, measurement count, regression or repeated issue to see matching reports. Measurement coverage includes retained measurements from earlier fixes. A single worse metric counts as a regression even if another improved. Quick dates include today in UTC. Remove individual filters with ×. **Previous report** and **Next report** follow the filtered order across pages.
 
+**Review queues** narrows the current filters to new reports without notes, open reports with notes, or open reports last updated at least seven UTC dates ago. These queues can overlap. **Save this view** stores filters and order (including any search terms) in the current browser. Remove a saved view with ×. Draft notes are kept in the editor only.
+
+Use **Preview** to edit status and the human note together. **Save & next** (Ctrl/⌘ + Enter) advances within the current page. **Reset** discards pending edits. If another reviewer changes the record, the dashboard rejects the stale write and keeps the draft available to copy before resetting.
+
 **Trends** compares 1–90 UTC filing days with the preceding period of equal length. The default is 14 days ending today. With only one boundary, the other is 13 days away. Earlier and Later move by a full period. Counts use the current status of each report, so they do not reconstruct historical queue sizes. Select a daily bar, a tool count or a measured unit to inspect its reports. Effects average samples with the same metric and unit. A report may contribute multiple samples. Ratios use each sample’s denominator. The Trends download includes both periods.
 
 **Download JSON** exports the applied filters, all-page distributions, analysis and impact totals. The file can contain search terms, tool names and repeated summaries. It excludes details and human note text. Keep it private.
