@@ -17,6 +17,16 @@ export const statuses = ['new', 'reviewing', 'resolved'] as const;
 export const completionOutcomes = ['improved', 'no_change'] as const;
 export type Kind = typeof kinds[number];
 export type Status = typeof statuses[number];
+export const reportSorts = ['newest', 'oldest', 'updated'] as const;
+export type ReportFilters = {
+  q?: string;
+  tool?: string;
+  from?: string;
+  to?: string;
+  sort?: typeof reportSorts[number];
+  status?: Status;
+  kind?: Kind;
+};
 export type CompletionOutcome = typeof completionOutcomes[number];
 export type ReportInput = { tool: string; kind: Kind; summary: string; details?: string };
 type ReportSummary = { id: string; tool: string; kind: Kind; summary: string; status: Status; created_at: string; updated_at: string };
@@ -43,6 +53,54 @@ export const isStatus = (value: unknown): value is Status => statuses.some(s => 
 
 export function isKind(value: unknown): value is Kind {
   return kinds.some(kind => kind === value);
+}
+
+export function isReportDay(value: unknown): value is string {
+  if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+  const date = new Date(value);
+  return Number.isFinite(date.getTime()) && date.toISOString().slice(0, 10) === value;
+}
+
+export const isReportSort = (value: unknown): value is typeof reportSorts[number] =>
+  reportSorts.some(sort => sort === value);
+
+function validText(value: unknown, max: number) {
+  return typeof value === 'string' && value.trim().length > 0 && value.isWellFormed() &&
+    !value.includes('\0') && [...value].length <= max;
+}
+
+export function isReportFilters(value: Record<string, unknown>): value is ReportFilters {
+  const { status, kind, sort, from, to, q, tool } = value;
+  return (status === undefined || isStatus(status)) && (kind === undefined || isKind(kind)) &&
+    (sort === undefined || isReportSort(sort)) &&
+    (from === undefined || isReportDay(from)) && (to === undefined || isReportDay(to)) &&
+    (from === undefined || to === undefined || from <= to) &&
+    (q === undefined || validText(q, 200)) && (tool === undefined || validText(tool, 120));
+}
+
+function reportWhere(filters: ReportFilters, status?: Status, kind?: Kind) {
+  if (status !== undefined && !isStatus(status)) throw new TypeError('Invalid report status');
+  if (kind !== undefined && !isKind(kind)) throw new TypeError('Invalid report kind');
+  if (!isReportFilters(filters)) throw new TypeError('Invalid report filters');
+  const clauses: string[] = [];
+  const params: string[] = [];
+  function add(clause: string, ...values: string[]) {
+    clauses.push(clause);
+    params.push(...values);
+  }
+  if (status) add('status = ?', status);
+  if (kind) add('kind = ?', kind);
+  if (filters.status && filters.status !== status) add('status = ?', filters.status);
+  if (filters.kind && filters.kind !== kind) add('kind = ?', filters.kind);
+  if (filters.tool) add('tool = ?', filters.tool.trim());
+  if (filters.from) add('created_at >= ?', filters.from + 'T00:00:00.000Z');
+  if (filters.to) add('created_at <= ?', filters.to + 'T23:59:59.999Z');
+  if (filters.q) {
+    // Search only public summary fields. instr treats SQL wildcards as literal text.
+    const q = filters.q.trim();
+    add('(instr(lower(id), lower(?)) OR instr(lower(tool), lower(?)) OR instr(lower(summary), lower(?)))', q, q, q);
+  }
+  return { where: clauses.length ? 'WHERE ' + clauses.join(' AND ') : '', params };
 }
 
 function toReport(row: RawReportRow | undefined): Report | undefined {
@@ -109,14 +167,12 @@ export function openStore(dir = process.env.PAPERCUTS_DATA_DIR ?? join(homedir()
   const get = db.prepare(`SELECT id, tool, kind, summary, details, status, created_at, updated_at,
     human_note, completion_comment, completion_outcome, cause, resolution, prevention, impact_json FROM reports WHERE id = ?`);
   const columns = 'id, tool, kind, summary, status, created_at, updated_at';
-  const order = 'ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?';
-  const list = db.prepare(`SELECT ${columns} FROM reports ${order}`);
-  const listByStatus = db.prepare(`SELECT ${columns} FROM reports WHERE status = ? ${order}`);
-  const listByKind = db.prepare(`SELECT ${columns} FROM reports WHERE kind = ? ${order}`);
-  const listByBoth = db.prepare(`SELECT ${columns} FROM reports WHERE status = ? AND kind = ? ${order}`);
-  const counts = db.prepare('SELECT status, kind, count(*) AS total FROM reports GROUP BY status, kind');
-  const resolvedImpact = db.prepare("SELECT status, completion_outcome, impact_json FROM reports WHERE status = 'resolved'");
-  const resolvedImpactByKind = db.prepare("SELECT status, completion_outcome, impact_json FROM reports WHERE status = 'resolved' AND kind = ?");
+  const orders = {
+    newest: 'created_at DESC, id DESC',
+    oldest: 'created_at ASC, id ASC',
+    updated: 'updated_at DESC, id DESC',
+  };
+  const tools = db.prepare('SELECT DISTINCT tool FROM reports ORDER BY tool');
   // data_version tracks other connections (including MCP); total_changes tracks this one.
   const revision = db.prepare('SELECT data_version, total_changes() AS local FROM pragma_data_version');
   const update = db.prepare('UPDATE reports SET status = ?, updated_at = ? WHERE id = ?');
@@ -141,21 +197,48 @@ export function openStore(dir = process.env.PAPERCUTS_DATA_DIR ?? join(homedir()
       insert.run(report.id, report.tool, report.kind, report.summary, report.details, report.status, timestamp, timestamp);
       return report;
     },
-    list(limit = 50, offset = 0, status?: Status, kind?: Kind): ReportSummary[] {
+    list(limit = 50, offset = 0, status?: Status, kind?: Kind, filters: ReportFilters = {}): ReportSummary[] {
       if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100 || !Number.isSafeInteger(offset) || offset < 0) throw new RangeError('Invalid report page');
-      if (status !== undefined && !isStatus(status)) throw new TypeError('Invalid report status');
-      if (kind !== undefined && !isKind(kind)) throw new TypeError('Invalid report kind');
-      if (status && kind) return listByBoth.all(status, kind, limit, offset) as ReportSummary[];
-      if (status) return listByStatus.all(status, limit, offset) as ReportSummary[];
-      if (kind) return listByKind.all(kind, limit, offset) as ReportSummary[];
-      return list.all(limit, offset) as ReportSummary[];
+      const { where, params } = reportWhere(filters, status, kind);
+      const order = orders[filters.sort ?? 'newest'];
+      return db.prepare(`SELECT ${columns} FROM reports ${where} ORDER BY ${order} LIMIT ? OFFSET ?`)
+        .all(...params, limit, offset) as ReportSummary[];
     },
-    counts() {
-      return counts.all() as { status: Status; kind: Kind; total: number }[];
+    tools(): string[] {
+      return tools.all().map(row => row.tool as string);
     },
-    impactSummary(kind?: Kind): ImpactSummary {
-      if (kind !== undefined && !isKind(kind)) throw new TypeError('Invalid report kind');
-      const rows = (kind ? resolvedImpactByKind.all(kind) : resolvedImpact.all()) as Array<{
+    counts(filters: ReportFilters = {}) {
+      const { where, params } = reportWhere(filters);
+      return db.prepare(`SELECT status, kind, count(*) AS total FROM reports ${where} GROUP BY status, kind`)
+        .all(...params) as { status: Status; kind: Kind; total: number }[];
+    },
+    aggregate(filters: ReportFilters = {}) {
+      const { where, params } = reportWhere(filters);
+      // One statement keeps all three distributions on the same SQLite snapshot.
+      const rows = db.prepare(`WITH matches AS MATERIALIZED (
+          SELECT substr(created_at, 1, 10) AS day, tool, status FROM reports ${where}
+        )
+        SELECT 'day' AS dimension, day AS value, count(*) AS total FROM matches GROUP BY day
+        UNION ALL SELECT 'tool', tool, count(*) FROM matches GROUP BY tool
+        UNION ALL SELECT 'status', status, count(*) FROM matches GROUP BY status
+        ORDER BY dimension, value`).all(...params) as { dimension: string; value: string; total: number }[];
+      const days: { day: string; total: number }[] = [];
+      const tools: { tool: string; total: number }[] = [];
+      const statuses: { status: Status; total: number }[] = [];
+      let total = 0;
+      for (const row of rows) {
+        if (row.dimension === 'day') {
+          days.push({ day: row.value, total: row.total });
+          total += row.total;
+        } else if (row.dimension === 'tool') tools.push({ tool: row.value, total: row.total });
+        else statuses.push({ status: row.value as Status, total: row.total });
+      }
+      tools.sort((a, b) => b.total - a.total);
+      return { total, days, tools, statuses };
+    },
+    impactSummary(kind?: Kind, filters: ReportFilters = {}): ImpactSummary {
+      const { where, params } = reportWhere(filters, 'resolved', kind);
+      const rows = db.prepare(`SELECT status, completion_outcome, impact_json FROM reports ${where}`).all(...params) as Array<{
         status: string;
         completion_outcome: string | null;
         impact_json: string | null;

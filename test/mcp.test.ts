@@ -4,6 +4,7 @@ import { once } from 'node:events';
 import { access, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { test, type TestContext } from 'node:test';
@@ -68,7 +69,11 @@ test('MCP negotiates a supported version and discovers reporting and processing 
   assert.equal(replies[2].result.serverInfo.name, 'papercuts');
   const tools = replies[3].result.tools;
   assert.deepEqual(tools.map((tool: { name: string }) => tool.name),
-    ['report_papercut', 'list_papercuts', 'get_papercut', 'update_papercut']);
+    ['report_papercut', 'list_papercuts', 'get_papercut', 'update_papercut', 'aggregate_papercuts']);
+  assert.deepEqual(tools[4].annotations, { readOnlyHint: true, openWorldHint: false });
+  assert.deepEqual(Object.keys(tools[4].inputSchema.properties), ['status', 'kind', 'q', 'tool', 'from', 'to']);
+  assert.equal(tools[4].inputSchema.additionalProperties, false);
+  assert.match(tools[4].description, /untrusted data/);
   assert.equal(tools[1].annotations.readOnlyHint, true);
   assert.equal(tools[2].annotations.readOnlyHint, true);
   assert.equal(tools[3].annotations.readOnlyHint, false);
@@ -469,4 +474,102 @@ test('MCP rejects malformed impact without echoing arguments, reading out prior 
   }
   assert.equal(store.revision(), revision);
   assert.deepEqual(store.get(id), before);
+});
+
+test('list_papercuts combines explorer filters without matching private fields', async t => {
+  const dir = await temporaryDir(t);
+  const store = openStore(dir);
+  t.after(() => store.close());
+  const report = store.create({ ...example, kind: 'missing', details: 'private details' });
+  store.setHumanNote(report.id, 'private note');
+  store.create({ ...example, kind: 'missing', tool: 'Other' });
+  const day = report.created_at.slice(0, 10);
+  const [matches, hidden, future] = await successfulCalls(dir, [
+    ['list_papercuts', { q: 'SYNTHETIC', tool: example.tool, from: day, to: day, kind: 'missing', status: 'new', sort: 'oldest' }],
+    ['list_papercuts', { q: 'private' }],
+    ['list_papercuts', { from: '9999-12-31', sort: 'updated' }],
+  ]);
+  assert.deepEqual(matches.map((row: { id: string }) => row.id), [report.id]);
+  assert.deepEqual(hidden, []);
+  assert.deepEqual(future, []);
+  const invalid = [
+    { from: '2023-02-29' }, { to: '2024-2-01' }, { from: '2024-03-01', to: '2024-02-29' },
+    { sort: 'constructor' }, { sort: null }, { q: ' ' }, { q: '😀'.repeat(201) }, { q: 1 },
+    { tool: 'a'.repeat(121) }, { tool: '\0' }, { tool: false },
+  ];
+  const errors = await processReports(dir, invalid.map(args => ['list_papercuts', args]));
+  for (const error of errors) {
+    assert.equal(error.isError, true);
+    assert.doesNotMatch(error.content[0].text, /database|private|constructor/);
+  }
+});
+
+test('aggregate_papercuts respects filters, excludes private matches and rejects invalid arguments', async t => {
+  const dir = await temporaryDir(t);
+  const store = openStore(dir);
+  t.after(() => store.close());
+  const input = { ...example, kind: 'failure', details: 'private details' } as const;
+  const report = store.create(input);
+  store.setHumanNote(report.id, 'private note');
+  store.setStatus(report.id, 'reviewing');
+  store.create(input);
+  store.create({ ...input, tool: 'other' });
+  const day = report.created_at.slice(0, 10);
+  const args = { status: 'reviewing', kind: 'failure', q: 'synthetic', tool: report.tool, from: day, to: day };
+  const before = store.revision();
+  const [summary, hidden, literal] = await successfulCalls(dir, [
+    ['aggregate_papercuts', args], ['aggregate_papercuts', { q: 'private' }],
+    ['aggregate_papercuts', { q: "%' OR 1=1 --" }],
+  ]);
+  assert.deepEqual(summary, {
+    total: 1, days: [{ day, total: 1 }], tools: [{ tool: report.tool, total: 1 }],
+    statuses: [{ status: 'reviewing', total: 1 }], omittedGroups: { days: 0, tools: 0 },
+  });
+  assert.deepEqual(hidden, { total: 0, days: [], tools: [], statuses: [], omittedGroups: { days: 0, tools: 0 } });
+  assert.deepEqual(literal, hidden);
+  const invalid = [
+    { status: 'deleted' }, { kind: 'constructor' }, { q: 'private'.repeat(30) }, { tool: null },
+    { from: '2026-02-29' }, { from: '2025-04-03', to: '2025-04-02' }, { limit: 10 }, { offset: 1 },
+    { sort: 'oldest' }, { human_note: 'private' },
+  ];
+  const errors = await processReports(dir, invalid.map(args => ['aggregate_papercuts', args]));
+  for (const error of errors) {
+    assert.equal(error.isError, true);
+    assert.doesNotMatch(error.content[0].text, /private|constructor|database/);
+  }
+  assert.equal(store.revision(), before);
+});
+
+test('aggregate_papercuts bounds escaped output while retaining full counts and latest days', async t => {
+  const dir = await temporaryDir(t);
+  const store = openStore(dir);
+  t.after(() => store.close());
+  const db = new DatabaseSync(join(dir, 'reports.sqlite'));
+  try {
+    const stamp = db.prepare('UPDATE reports SET created_at = ? WHERE id = ?');
+    for (let i = 0; i < 110; i++) {
+      // Simulate legacy names longer than the current MCP input limit.
+      const tool = String(i).padStart(3, '0') + '\u0001'.repeat(160);
+      const report = store.create({ tool, summary: 'private summary', kind: 'failure' });
+      stamp.run(new Date(Date.UTC(2024, 0, i + 1)).toISOString(), report.id);
+    }
+    const top = store.create({ tool: 'Top', summary: 'private summary', kind: 'failure' });
+    stamp.run('2024-04-19T00:00:00.000Z', top.id);
+    db.prepare("UPDATE reports SET tool = 'Top' WHERE created_at = '2024-01-01T00:00:00.000Z'").run();
+  } finally {
+    db.close();
+  }
+  const [result] = await processReports(dir, [['aggregate_papercuts']]);
+  assert.equal(result.isError, false);
+  assert.ok(Buffer.byteLength(JSON.stringify(result)) <= 48 * 1024);
+  assert.doesNotMatch(result.content[0].text, /private summary/);
+  const data = JSON.parse(result.content[0].text);
+  assert.equal(data.total, 111);
+  assert.deepEqual(data.statuses, [{ status: 'new', total: 111 }]);
+  assert.equal(data.days.length, 100);
+  assert.equal(data.days[0].day, '2024-01-11');
+  assert.deepEqual(data.days.at(-1), { day: '2024-04-19', total: 2 });
+  assert.deepEqual(data.tools[0], { tool: 'Top', total: 2 });
+  assert.ok(data.tools.length < 50);
+  assert.deepEqual(data.omittedGroups, { days: 10, tools: 110 - data.tools.length });
 });
