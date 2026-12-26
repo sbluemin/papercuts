@@ -1,6 +1,6 @@
 {
   "name": "papercuts",
-  "version": "0.9.0",
+  "version": "0.10.0",
   "author": { "name": "Papercuts contributors" },
   "description": "File tool friction reports on request, review them locally and record resolutions."
 }

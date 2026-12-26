@@ -214,6 +214,21 @@ describe('dashboard', () => {
     assert.match(res.body, /Mark resolved/);
   });
 
+  it('validates exploration filters and carries escaped search context through detail and back', async () => {
+    for (const query of ['sort=unknown', 'from=2026-02-29', 'to=2026-01-01&from=2026-01-02', 'q=%00', 'tool=' + 'a'.repeat(121), 'q=' + 'a'.repeat(201)]) {
+      assert.equal((await raw(base + '/?' + query)).status, 400);
+    }
+    const query = '?q=%3Cscript%3E&from=2026-01-01&to=2026-01-01&sort=oldest';
+    const list = (await raw(base + '/' + query)).body;
+    const escaped = query.replaceAll('&', '&amp;');
+    assert.equal(reportHref(list), '/reports/' + ids.xss + escaped);
+    assert.ok(list.includes('value="&lt;script&gt;"'));
+    assert.doesNotMatch(list, /<script>/);
+    const detail = (await raw(base + '/reports/' + ids.xss + query)).body;
+    assert.ok(detail.includes('href="/' + escaped + '"'));
+    assert.ok(detail.includes('/note' + escaped + '"'));
+  });
+
   it('rejects bad queries and unknown reports with friendly errors', async () => {
     for (const q of ['?kind=bogus', '?kind=constructor', '?status=bogus', '?page=0', '?page=-1', '?page=abc', '?page=99999', '?page=1001']) {
       assert.equal((await raw(`${base}/${q}`)).status, 400, q);

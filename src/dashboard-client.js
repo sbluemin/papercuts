@@ -116,7 +116,25 @@ function syncList(next) {
   const active = document.activeElement;
   const link = active.closest('a')?.href;
   const copy = active.closest('button.copy-id')?.dataset.copyId;
-  main.replaceChildren(...next.childNodes);
+  // Preserve the form itself, including focus, selection and in-progress IME text.
+  const tools = main.querySelector('[name=tool]');
+  const updated = next.querySelector('[name=tool]');
+  if (!tools.isEqualNode(updated)) {
+    const choice = tools.value;
+    tools.replaceChildren(...updated.childNodes);
+    tools.value = choice;
+  }
+  for (const id of ['facets', 'results']) {
+    const current = document.getElementById(id);
+    const incoming = next.querySelector('#' + id);
+    if (current.isEqualNode(incoming)) continue;
+    for (const selector of ['.chart-days', '.chart-tools']) {
+      const old = current.querySelector(selector);
+      const fresh = incoming.querySelector(selector);
+      if (old && fresh && old.isEqualNode(fresh)) fresh.replaceWith(old);
+    }
+    current.replaceChildren(...incoming.childNodes);
+  }
   const target = link ? Array.from(main.querySelectorAll('a')).find(a => a.href === link)
     : copy ? Array.from(main.querySelectorAll('button.copy-id')).find(b => b.dataset.copyId === copy)
     : null;
@@ -255,6 +273,41 @@ async function save(event) {
     note.readOnly = false;
   }
 }
+
+const explorer = main.querySelector('.explorer');
+if (explorer) {
+  const { from, to } = explorer.elements;
+  const constrainDates = () => {
+    from.max = to.value;
+    to.min = from.value;
+  };
+  constrainDates();
+  explorer.addEventListener('input', constrainDates);
+  // Switching facets applies pending search criteria and starts at page one.
+  main.addEventListener('click', event => {
+    const link = event.target.closest('.filter a, .chart-tools a');
+    if (!link || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey || event.button) return;
+    if (!explorer.reportValidity()) return event.preventDefault();
+    const target = new URL(link.href);
+    for (const key of ['q', 'tool', 'from', 'to', 'sort']) {
+      if (key === 'tool' && link.closest('.chart-tools')) continue;
+      const value = explorer.elements.namedItem(key).value.trim();
+      if (value) target.searchParams.set(key, value);
+      else target.searchParams.delete(key);
+    }
+    event.preventDefault();
+    location.assign(target);
+  });
+}
+
+// Relative times advance even while the database revision stays unchanged.
+setInterval(() => {
+  for (const el of main.querySelectorAll('.age')) {
+    const m = Math.max(0, Math.floor((Date.now() - Date.parse(el.dataset.created)) / 60000));
+    el.textContent = 'Filed ' + (m < 1 ? 'just now' : m < 60 ? m + 'm ago' :
+      m < 1440 ? Math.floor(m / 60) + 'h ago' : Math.floor(m / 1440) + 'd ago');
+  }
+}, 60000);
 
 enhance(main);
 

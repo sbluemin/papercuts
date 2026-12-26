@@ -621,7 +621,7 @@ test('375px light and dark views show the tool-call summary and every impact sta
         assert.equal(await page.locator('.impact .impact-title').innerText(), 'Quantitative impact (earlier fix)');
         // The preserved-record note comes before both the earlier impact and the postmortem.
         const order = await page.locator('.resolution').evaluate(el => [...el.children].map(c => c.className || c.tagName));
-        assert.deepEqual(order.slice(1), ['completion-comment', 'note', 'impact', 'DL']);
+        assert.deepEqual(order.slice(1), ['completion-comment', 'note', 'impact', 'impact-comparison', 'DL']);
         assert.equal(await width(), 375);
       } finally {
         await page.close();
@@ -825,4 +825,98 @@ test('report IDs copy the full receipt from the list and detail without opening 
   assert.equal(await page.locator(`.report .id[title="${first.id}"]`).innerText(), first.id.slice(0, 11));
   await page.goto(dashboard.url + 'reports/' + first.id);
   assert.equal(await page.locator('.facts .id').innerText(), first.id);
+});
+
+test('explore synthetic reports, keep pending filters during polling and return from detail', { timeout: 60000 }, async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'pc-explore-'));
+  const store = openStore(dir);
+  const writer = openStore(dir);
+  const dashboard = await startDashboard({ store, port: 0, dataLabel: 'Synthetic sample' });
+  const browser = await chromium.launch();
+  t.after(async () => {
+    await browser.close();
+    await dashboard.close();
+    writer.close();
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const db = new DatabaseSync(join(dir, 'reports.sqlite'));
+  const date = db.prepare('UPDATE reports SET created_at = ? WHERE id = ?');
+  const examples = [
+    ['Search', 'Empty queries cause a timeout'],
+    ['Browser', 'Retry loses the active tab'],
+    ['Search', 'Retry duplicates the first result'],
+    ['Export', 'Retry drops the header row'],
+    ['Search', 'Retry ignores the date range'],
+    ['Browser', 'Retry clears the selected filters'],
+    ['Search', 'Retry changes the result order'],
+    ['Search', 'Retry requires a second confirmation'],
+  ];
+  const reports = examples.map(([tool, summary], i) => {
+    const report = writer.create({ tool, summary, kind: i === 7 ? 'inefficiency' : i === 6 ? 'confusing' : 'failure' });
+    date.run('2026-06-' + (10 + Math.floor(i / 3)) + 'T0' + i + ':30:00.000Z', report.id);
+    if (i === 3 || i === 6) writer.setStatus(report.id, 'reviewing');
+    return report;
+  });
+  db.close();
+  writer.resolve(reports[2].id, {
+    completion_comment: 'Retries now return unique results.',
+    cause: 'The first page was appended twice.', resolution: 'Replace duplicate pages.', prevention: 'Replay a two-page search.',
+    impact: { status: 'measured', condition: 'Same two-page search', evidence: 'Synthetic replay', metrics: [
+      { metric: 'tool_calls', before: 7, after: 2, unit: 'calls/task' },
+      { metric: 'tokens', before: 800, after: 920, unit: 'tokens/run' },
+    ] },
+  });
+  const page = await browser.newPage({ viewport: { width: 1440, height: 1040 } });
+  page.setDefaultTimeout(6000);
+  await page.goto(dashboard.url);
+  const q = page.locator('[name=q]');
+  await q.fill('Retry');
+  await q.evaluate((input: HTMLInputElement) => input.setSelectionRange(2, 4));
+  writer.create({ tool: 'Indexer', kind: 'missing', summary: 'No progress indicator' });
+  await page.getByText('No progress indicator').waitFor();
+  assert.deepEqual(await q.evaluate((el: HTMLInputElement) => [el === document.activeElement, el.value, el.selectionStart, el.selectionEnd]), [true, 'Retry', 2, 4]);
+  assert.equal(await page.locator('[name=tool] option').count(), 5);
+  await page.selectOption('[name=sort]', 'oldest');
+  await page.fill('[name=from]', '2026-06-10');
+  await page.fill('[name=to]', '2026-06-12');
+  await page.getByRole('button', { name: 'Apply' }).click();
+  assert.equal(await page.locator('.report').count(), 7);
+  assert.equal(await page.locator('.age').count(), 6);
+  assert.deepEqual(await page.locator('.chart-days .chart-row span').allTextContents(), ['2','3','2']);
+  assert.deepEqual(await page.locator('.report-charts figure:last-child .chart-row span:last-child').allTextContents(), ['4','2','1']);
+  assert.equal(await page.locator('.summary').first().innerText(), examples[1][1]);
+  const capture = async (name: string) => {
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+    if (process.env.PAPERCUTS_SCREENSHOTS) await page.screenshot({ path: join(process.env.PAPERCUTS_SCREENSHOTS, name + '.png'), fullPage: true });
+  };
+  await capture('desktop');
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.emulateMedia({ colorScheme: 'dark' });
+  await capture('mobile');
+  await page.locator('.chart-tools a').first().click();
+  assert.equal(await page.inputValue('[name=tool]'), 'Search');
+  assert.equal(await page.locator('.report').count(), 4);
+  await page.locator('.summary a').first().click();
+  assert.equal(await page.locator('.chart-pair[data-change=improved]').count(), 1);
+  assert.equal(await page.locator('.chart-pair[data-change=regressed]').count(), 1);
+  await capture('comparison');
+  await page.locator('.back a').click();
+  assert.equal(await q.inputValue(), 'Retry');
+  assert.equal(await page.inputValue('[name=sort]'), 'oldest');
+  await q.fill('duplicate');
+  await page.locator('.kinds a').nth(1).click();
+  assert.equal(await q.inputValue(), 'duplicate');
+  assert.equal(await page.locator('.report').count(), 1);
+  await page.locator('.summary a').click();
+  await page.getByRole('link', { name: 'All reports for this tool' }).click();
+  assert.equal(await page.locator('.report').count(), 5);
+  await q.fill(reports[2].id);
+  await q.press('Enter');
+  assert.equal(await page.locator('.report').count(), 1);
+  await page.selectOption('[name=tool]', 'Browser');
+  await page.getByRole('button', { name: 'Apply' }).click();
+  await page.getByText('No matching reports').waitFor();
+  await page.getByText('Reset', { exact: true }).click();
+  assert.equal(await page.locator('.report').count(), 9);
 });
