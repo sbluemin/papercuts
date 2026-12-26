@@ -112,6 +112,7 @@ main.addEventListener('click', event => {
 });
 
 function syncList(next) {
+  const visible = panel() && !panel().hidden;
   if (main.isEqualNode(next)) return;
   const active = document.activeElement;
   const link = active.closest('a')?.href;
@@ -135,6 +136,7 @@ function syncList(next) {
     }
     current.replaceChildren(...incoming.childNodes);
   }
+  initQueue(visible);
   const target = link ? Array.from(main.querySelectorAll('a')).find(a => a.href === link)
     : copy ? Array.from(main.querySelectorAll('button.copy-id')).find(b => b.dataset.copyId === copy)
     : null;
@@ -331,3 +333,145 @@ if (note) {
 setInterval(refresh, 1000);
 document.addEventListener('visibilitychange', refresh);
 window.addEventListener('pageshow', refresh);
+
+// The preview uses the same read-only fields and sanitized text as the full report.
+const narrow = matchMedia('(max-width: 56rem)');
+const refine = main.querySelector('.refine');
+const rows = () => [...main.querySelectorAll('.report:has(.summary a)')];
+const panel = () => main.querySelector('.inspector');
+let selected, pending;
+function setting(key, value) {
+  try {
+    if (value === undefined) return sessionStorage.getItem('pc.' + key);
+    sessionStorage.setItem('pc.' + key, value);
+  } catch { /* Storage is optional. */ }
+}
+function density(compact) {
+  main.querySelector('.desk').classList.toggle('compact', compact);
+  main.querySelector('.density').setAttribute('aria-pressed', String(compact));
+}
+function selectRow(row) {
+  selected = row?.querySelector('.summary a').href;
+  for (const item of rows()) {
+    item.classList.toggle('selected', item === row);
+    item.querySelector('.peek').setAttribute('aria-expanded', String(item === row && !panel().hidden));
+  }
+}
+function closePreview() {
+  pending?.abort();
+  panel().hidden = true;
+  const row = main.querySelector('.selected');
+  selectRow(row);
+  row?.querySelector('.peek').focus();
+}
+async function preview(row, focus = false) {
+  if (!row) return;
+  pending?.abort();
+  pending = new AbortController();
+  const { signal } = pending;
+  const box = panel();
+  box.hidden = false;
+  selectRow(row);
+  const items = rows();
+  const index = items.indexOf(row);
+  box.querySelector('.previewNav span').textContent = (index + 1) + ' / ' + items.length;
+  box.querySelector('.prevPeek').disabled = index === 0;
+  box.querySelector('.nextPeek').disabled = index === items.length - 1;
+  if (focus && narrow.matches) box.querySelector('.closePeek').focus({preventScroll:true});
+  if (focus && !narrow.matches) row.scrollIntoView({block:'nearest'});
+  const body = box.querySelector('.previewBody');
+  body.textContent = 'Loading report…';
+  body.scrollTop = 0;
+  const link = document.createElement('a');
+  link.href = selected;
+  link.className = 'button';
+  link.textContent = 'Open report';
+  try {
+    const response = await fetch(selected, {signal: AbortSignal.any([signal, AbortSignal.timeout(8000)])});
+    if (!response.ok) throw new Error();
+    const doc = new DOMParser().parseFromString(await response.text(), 'text/html');
+    if (signal.aborted) return;
+    body.replaceChildren();
+    const add = (tag, value, cls = '') => {
+      const el = document.createElement(tag);
+      el.textContent = value;
+      el.className = cls;
+      body.append(el);
+    };
+    add('h2', doc.querySelector('h1').textContent);
+    add('p', [row.querySelector('.tool'), row.querySelector('.state'), row.querySelector('time')].map(el => el?.textContent).filter(Boolean).join(' · '), 'meta');
+    for (const [label, selector] of [['Details','.detail-body pre'], ['Human note','.human-note p.details'], ['Resolution','.completion-comment .details']]) {
+      const value = doc.querySelector(selector)?.textContent;
+      if (!value) continue;
+      add('h3', label);
+      add('pre', value.length > 600 ? value.slice(0,600) + '…' : value, 'details');
+    }
+  } catch {
+    if (signal.aborted) return;
+    body.textContent = 'Preview unavailable. ';
+  }
+  body.append(link);
+}
+function initQueue(restore = false) {
+  if (!panel()) return;
+  for (const button of main.querySelectorAll('.peek,.density')) button.hidden = false;
+  density(setting('compact') === 'true');
+  const items = rows();
+  const row = items.find(item => item.querySelector('a').href === selected) || items[0];
+  if (row && (restore || (!selected && !narrow.matches))) preview(row);
+  else selectRow(row);
+}
+if (refine) {
+  refine.open = setting('filters') === 'true';
+  refine.ontoggle = () => setting('filters', String(refine.open));
+  const resume = setting('return') === location.href;
+  if (resume) {
+    selected = setting('selection');
+    scrollTo(0, Number(setting('scroll')));
+    setting('return', '');
+  }
+  initQueue(resume && !narrow.matches);
+  narrow.onchange = () => { if (panel()) initQueue(!narrow.matches); if (narrow.matches && panel()) panel().hidden = true; };
+  main.addEventListener('click', event => {
+    const el = event.target;
+    const link = el.closest('.summary a, .previewBody a');
+    if (link) {
+      setting('return', location.href);
+      setting('selection', link.href);
+      setting('scroll', String(scrollY));
+    }
+    if (el.closest('.density')) {
+      const compact = !main.querySelector('.desk').classList.contains('compact');
+      density(compact);
+      setting('compact', String(compact));
+    }
+    if (el.closest('.peek')) preview(el.closest('.report'), true);
+    if (el.closest('.closePeek')) closePreview();
+    if (el.closest('.prevPeek,.nextPeek')) movePreview(el.closest('.nextPeek') ? 1 : -1);
+  });
+  document.addEventListener('keydown', event => {
+    if (event.ctrlKey || event.metaKey || event.altKey || event.isComposing || event.target.matches('input,select,textarea')) return;
+    if (event.key === '/') {
+      event.preventDefault();
+      if (narrow.matches && panel() && !panel().hidden) closePreview();
+      refine.open = true;
+      explorer.elements.q.focus();
+    }
+    if (!panel()) return;
+    if (event.key === 'Escape' && !panel().hidden) closePreview();
+    if (event.key === 'j' || event.key === 'k') movePreview(event.key === 'j' ? 1 : -1);
+    if (event.key === 'Tab' && narrow.matches && !panel().hidden) {
+      const controls = panel().querySelectorAll('button:enabled,a');
+      const first = controls[0], last = controls[controls.length-1];
+      if (event.shiftKey ? event.target === first : event.target === last) {
+        event.preventDefault();
+        (event.shiftKey ? last : first).focus();
+      }
+    }
+  });
+}
+function movePreview(step) {
+  const items = rows();
+  const index = items.indexOf(main.querySelector('.selected'));
+  preview(items[index + step], true);
+}

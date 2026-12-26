@@ -18,7 +18,7 @@ export const statuses = ['new', 'reviewing', 'resolved'] as const;
 export const completionOutcomes = ['improved', 'no_change'] as const;
 export type Kind = typeof kinds[number];
 export type Status = typeof statuses[number];
-export const reportSorts = ['newest', 'oldest', 'updated'] as const;
+export const reportSorts = ['newest', 'oldest', 'updated', 'tool', 'priority'] as const;
 export const ageGroups = ['0-6', '7-29', '30-89', '90+'] as const;
 export const outcomeGroups = [...completionOutcomes, 'unknown'] as const;
 export const measurements = ['measured', 'unmeasured', 'worsened'] as const;
@@ -129,9 +129,10 @@ function reportWhere(filters: ReportFilters, status?: Status, kind?: Kind) {
   if (filters.from) add('created_at >= ?', filters.from + 'T00:00:00.000Z');
   if (filters.to) add('created_at <= ?', filters.to + 'T23:59:59.999Z');
   if (filters.q) {
-    // Search only public summary fields. instr treats SQL wildcards as literal text.
+    // Literal matching covers receipt prefixes with or without PC- and keeps % and _ literal.
     const q = filters.q.trim();
-    add('(instr(lower(id), lower(?)) OR instr(lower(tool), lower(?)) OR instr(lower(summary), lower(?)))', q, q, q);
+    add(`(instr(lower(id), lower(?)) OR instr(lower(tool), lower(?))
+      OR instr(lower(summary), lower(?)) OR instr(lower(human_note), lower(?)))`, q, q, q, q);
   }
   return { where: clauses.length ? 'WHERE ' + clauses.join(' AND ') : '', params };
 }
@@ -209,6 +210,8 @@ export function openStore(dir = process.env.PAPERCUTS_DATA_DIR ?? join(homedir()
     newest: 'created_at DESC, id DESC',
     oldest: 'created_at ASC, id ASC',
     updated: 'updated_at DESC, id DESC',
+    tool: 'tool COLLATE NOCASE ASC, created_at DESC, id DESC',
+    priority: "(status = 'resolved') ASC, created_at ASC, id ASC",
   };
   const tools = db.prepare('SELECT DISTINCT tool FROM reports ORDER BY tool');
   // data_version tracks other connections (including MCP); total_changes tracks this one.

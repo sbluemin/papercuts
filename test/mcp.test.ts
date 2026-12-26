@@ -480,7 +480,7 @@ test('MCP rejects malformed impact without echoing arguments, reading out prior 
   assert.deepEqual(store.get(id), before);
 });
 
-test('list_papercuts combines explorer filters without matching private fields', async t => {
+test('list_papercuts matches human notes and receipt prefixes without returning notes or details', async t => {
   const dir = await temporaryDir(t);
   const store = openStore(dir);
   t.after(() => store.close());
@@ -488,12 +488,17 @@ test('list_papercuts combines explorer filters without matching private fields',
   store.setHumanNote(report.id, 'private note');
   store.create({ ...example, kind: 'missing', tool: 'Other' });
   const day = report.created_at.slice(0, 10);
-  const [matches, hidden, future] = await successfulCalls(dir, [
+  const [matches, hidden, future, note, prefix] = await successfulCalls(dir, [
     ['list_papercuts', { q: 'SYNTHETIC', tool: example.tool, from: day, to: day, kind: 'missing', status: 'new', sort: 'oldest' }],
-    ['list_papercuts', { q: 'private' }],
+    ['list_papercuts', { q: 'private details' }],
     ['list_papercuts', { from: '9999-12-31', sort: 'updated' }],
+    ['list_papercuts', { q: 'PRIVATE NOTE', sort: 'tool' }],
+    ['list_papercuts', { q: report.id.slice(0, 16), sort: 'priority' }],
   ]);
   assert.deepEqual(matches.map((row: { id: string }) => row.id), [report.id]);
+  assert.deepEqual(note, matches);
+  assert.deepEqual(prefix, matches);
+  assert.doesNotMatch(JSON.stringify(note), /private|human_note|details/);
   assert.deepEqual(hidden, []);
   assert.deepEqual(future, []);
   const invalid = [
@@ -508,7 +513,7 @@ test('list_papercuts combines explorer filters without matching private fields',
   }
 });
 
-test('aggregate_papercuts respects filters, excludes private matches and rejects invalid arguments', async t => {
+test('aggregate_papercuts matches notes, excludes details and rejects invalid arguments', async t => {
   const dir = await temporaryDir(t);
   const store = openStore(dir);
   t.after(() => store.close());
@@ -521,9 +526,10 @@ test('aggregate_papercuts respects filters, excludes private matches and rejects
   const day = report.created_at.slice(0, 10);
   const args = { status: 'reviewing', kind: 'failure', q: 'synthetic', tool: report.tool, from: day, to: day };
   const before = store.revision();
-  const [summary, hidden, literal] = await successfulCalls(dir, [
-    ['aggregate_papercuts', args], ['aggregate_papercuts', { q: 'private' }],
+  const [summary, hidden, literal, noteMatches] = await successfulCalls(dir, [
+    ['aggregate_papercuts', args], ['aggregate_papercuts', { q: 'private details' }],
     ['aggregate_papercuts', { q: "%' OR 1=1 --" }],
+    ['aggregate_papercuts', { q: 'private note' }],
   ]);
   assert.deepEqual(summary, {
     total: 1, days: [{ day, total: 1 }], tools: [{ tool: report.tool, total: 1 }],
@@ -531,6 +537,7 @@ test('aggregate_papercuts respects filters, excludes private matches and rejects
   });
   assert.deepEqual(hidden, { total: 0, days: [], tools: [], statuses: [], omittedGroups: { days: 0, tools: 0 } });
   assert.deepEqual(literal, hidden);
+  assert.deepEqual(noteMatches, summary);
   const invalid = [
     { status: 'deleted' }, { kind: 'constructor' }, { q: 'private'.repeat(30) }, { tool: null },
     { from: '2026-02-29' }, { from: '2025-04-03', to: '2025-04-02' }, { limit: 10 }, { offset: 1 },

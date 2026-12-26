@@ -47,7 +47,7 @@ const dayField = { type: 'string', pattern: '^\\d{4}-\\d{2}-\\d{2}$' };
 const filterFields = {
   status: statusField,
   kind: { type: 'string', enum: kinds },
-  q: { type: 'string', minLength: 1, maxLength: 200, description: 'Literal substring of ID, tool or summary, ignoring ASCII case.' },
+  q: { type: 'string', minLength: 1, maxLength: 200, description: 'Literal substring of report ID (including prefixes with or without PC-), tool, summary or human note, ignoring ASCII case.' },
   tool: { type: 'string', minLength: 1, maxLength: fields.tool, description: 'Exact tool name.' },
   from: { ...dayField, description: 'First creation date, inclusive (UTC YYYY-MM-DD).' },
   to: { ...dayField, description: 'Last creation date, inclusive (UTC YYYY-MM-DD).' },
@@ -84,7 +84,7 @@ const listTool = {
     type: 'object',
     properties: {
       ...filterFields,
-      sort: { type: 'string', enum: reportSorts, default: 'newest', description: 'Order by creation date or most recently updated first.' },
+      sort: { type: 'string', enum: reportSorts, default: 'newest', description: 'Sort by creation date, latest update, tool name A-Z (newest first within ties), or priority (unresolved first, oldest first within each group).' },
       limit: { type: 'integer', minimum: 1, maximum: 100, default: 50 },
       offset: { type: 'integer', minimum: 0, maximum: Number.MAX_SAFE_INTEGER, default: 0 },
     },
@@ -303,7 +303,7 @@ function callTool(name: string, args: Record<string, unknown>) {
       return result;
     }
     const { sort } = args;
-    if (sort !== undefined && !isReportSort(sort)) return toolResult('Use sort newest, oldest or updated.', true);
+    if (sort !== undefined && !isReportSort(sort)) return toolResult(`Use sort: ${reportSorts.join(', ')}.`, true);
     if (typeof limit !== 'number' || !Number.isSafeInteger(limit) || limit < 1 || limit > 100 ||
         typeof offset !== 'number' || !Number.isSafeInteger(offset) || offset < 0) {
       return toolResult('Use an integer limit from 1 to 100 and a nonnegative safe integer offset.', true);

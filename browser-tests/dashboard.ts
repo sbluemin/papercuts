@@ -354,7 +354,7 @@ test('live lists, filters and a draft follow MCP writes and repeated resolutions
   await list.getByText('No reports yet').waitFor();
   const summary = 'Search fails on an empty page';
   callMcp(dir, 'report_papercut', { tool: 'Search', kind: 'failure', summary, details: 'An empty result set returns an error.' });
-  await list.getByText(summary).waitFor();
+  await list.locator('.queue').getByText(summary).waitFor();
   await filtered.getByText(summary).waitFor();
   const { id } = store.list()[0];
   const detail = await open('reports/' + id + '?kind=failure&saved=new');
@@ -367,6 +367,7 @@ test('live lists, filters and a draft follow MCP writes and repeated resolutions
   await detail.locator('.status-current[data-status=reviewing]').waitFor();
   await list.locator('.state[data-status=reviewing]').waitFor();
   await filtered.getByText('No matching reports').waitFor();
+  await filtered.locator(".refine summary").click();
   await filtered.getByRole('link', { name: 'Reviewing 1' }).waitFor();
   assert.equal(await filtered.getByRole('link', { name: 'Failure 0' }).getAttribute('aria-current'), 'page');
   await list.getByText('No comparable tool-call measurements yet').waitFor();
@@ -401,6 +402,7 @@ test('live pagination follows inserts and removals from a filtered page', async 
   await second.getByText('Nothing on this page').waitFor();
   const last = writer.create({ tool: 'CLI', kind: 'other', summary: 'Additional example' });
   await first.getByText('Older').waitFor();
+  await second.locator(".refine summary").click();
   await second.getByRole('link', { name: 'New ' + (PAGE_SIZE + 1) }).waitFor();
   assert.equal(await second.locator('.report').count(), 1);
   writer.setStatus(last.id, 'resolved');
@@ -870,11 +872,12 @@ test('explore synthetic reports, keep pending filters during polling and return 
   const page = await browser.newPage({ viewport: { width: 1440, height: 1040 } });
   page.setDefaultTimeout(6000);
   await page.goto(dashboard.url);
+  await page.locator(".refine summary").click();
   const q = page.locator('[name=q]');
   await q.fill('Retry');
   await q.evaluate((input: HTMLInputElement) => input.setSelectionRange(2, 4));
   writer.create({ tool: 'Indexer', kind: 'missing', summary: 'No progress indicator' });
-  await page.getByText('No progress indicator').waitFor();
+  await page.locator('.queue').getByText('No progress indicator').waitFor();
   assert.deepEqual(await q.evaluate((el: HTMLInputElement) => [el === document.activeElement, el.value, el.selectionStart, el.selectionEnd]), [true, 'Retry', 2, 4]);
   assert.equal(await page.locator('[name=tool] option').count(), 5);
   await page.selectOption('[name=sort]', 'oldest');

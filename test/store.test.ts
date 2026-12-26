@@ -565,7 +565,11 @@ void test('explorer filters share inclusive UTC bounds, stable pages and unpagin
   equal(store.aggregate({ q: first.id.toUpperCase() }).total, 1);
   equal(store.aggregate({ q: ' FIXT ' }).total, 2);
   equal(store.aggregate({ tool: 'FIXTURE' }).total, 0);
-  for (const q of ['Private', fix.cause, fix.resolution, fix.prevention, fix.completion_comment, "' OR 1=1 --"]) {
+  for (const q of ['private NOTE', first.id.slice(0, 16).toLowerCase(), first.id.slice(3, 16).toUpperCase()]) {
+    deepEqual(store.list(10, 0, undefined, undefined, { q }).map(r => r.id), [first.id]);
+    equal(store.impactSummary(undefined, { q }).resolvedTotal, 1);
+  }
+  for (const q of ['Private details', fix.cause, fix.resolution, fix.prevention, fix.completion_comment, "' OR 1=1 --"]) {
     deepEqual(store.aggregate({ q }), { total: 0, days: [], tools: [], statuses: [] });
   }
   throws(() => store.counts({ from: '2023-02-29' }), TypeError);
