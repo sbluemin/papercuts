@@ -25,7 +25,9 @@ export const ageGroups = ['0-6', '7-29', '30-89', '90+'] as const;
 export const outcomeGroups = [...completionOutcomes, 'unknown'] as const;
 export const measurements = ['measured', 'unmeasured', 'worsened'] as const;
 export const noteFilters = ['with', 'without'] as const;
+export const reviewQueues = ['untriaged', 'followup', 'stale'] as const;
 export type ReportFilters = {
+  queue?: typeof reviewQueues[number];
   open?: 'yes';
   metric?: string;
   unit?: string;
@@ -87,8 +89,9 @@ function validText(value: unknown, max: number) {
 export function isReportFilters(value: Record<string, unknown>): value is ReportFilters {
   const { status, kind, sort, from, to, q, tool } = value;
   const { age, outcome, measurement, note, summary } = value;
-  const { open, metric, unit } = value;
-  return (open === undefined || open === 'yes') &&
+  const { open, metric, unit, queue } = value;
+  return (queue === undefined || reviewQueues.some(key => key === queue)) &&
+    (open === undefined || open === 'yes') &&
     (metric === undefined || impactMetrics.some(key => key === metric)) &&
     (unit === undefined || allImpactUnits.some(key => key === unit)) &&
     (age === undefined || ageGroups.some(key => key === age)) &&
@@ -110,6 +113,13 @@ const ageBucket = `CASE
   WHEN created_at >= date('now', '-89 days') THEN '30-89'
   ELSE '90+' END`;
 
+const hasNote = "coalesce(trim(human_note), '') <> ''";
+const queueConditions = {
+  untriaged: `status = 'new' AND NOT (${hasNote})`,
+  followup: `status <> 'resolved' AND ${hasNote}`,
+  stale: "status <> 'resolved' AND updated_at < date('now', '-6 days')",
+};
+
 function reportWhere(filters: ReportFilters, status?: Status, kind?: Kind) {
   if (status !== undefined && !isStatus(status)) throw new TypeError('Invalid report status');
   if (kind !== undefined && !isKind(kind)) throw new TypeError('Invalid report kind');
@@ -126,7 +136,8 @@ function reportWhere(filters: ReportFilters, status?: Status, kind?: Kind) {
   if (filters.kind && filters.kind !== kind) add('kind = ?', filters.kind);
   if (filters.tool) add('tool = ?', filters.tool.trim());
   if (filters.summary) add('summary = ?', filters.summary.trim());
-  if (filters.note) add(filters.note === 'with' ? "coalesce(trim(human_note), '') <> ''" : "coalesce(trim(human_note), '') = ''");
+  if (filters.note) add(filters.note === 'with' ? hasNote : `NOT (${hasNote})`);
+  if (filters.queue) add(queueConditions[filters.queue]);
   if (filters.open) add("status <> 'resolved'");
   if (filters.metric || filters.unit) {
     add("status = 'resolved' AND has_metric(impact_json, ?, ?)", filters.metric ?? '', filters.unit ?? '');
@@ -279,6 +290,9 @@ export function openStore(dir = process.env.PAPERCUTS_DATA_DIR ?? join(homedir()
   const revision = db.prepare('SELECT data_version, total_changes() AS local FROM pragma_data_version');
   const update = db.prepare('UPDATE reports SET status = ?, updated_at = ? WHERE id = ?');
   const updateNote = db.prepare('UPDATE reports SET human_note = ?, updated_at = ? WHERE id = ?');
+  const saveReview = db.prepare(`UPDATE reports SET status = ?, human_note = ?, updated_at = ?
+    WHERE id = ? AND updated_at = ? AND status = ? AND human_note IS ?`);
+  const exists = db.prepare('SELECT 1 FROM reports WHERE id = ?');
   const resolveWithFix = db.prepare(`UPDATE reports SET status = 'resolved', cause = ?, resolution = ?, prevention = ?,
     updated_at = ? WHERE id = ?`);
   const setImprovement = db.prepare("UPDATE reports SET completion_comment = ?, completion_outcome = 'improved', impact_json = ? WHERE id = ?");
@@ -317,6 +331,16 @@ export function openStore(dir = process.env.PAPERCUTS_DATA_DIR ?? join(homedir()
   return {
     repetitions,
     resolutionSummary,
+    queues(filters: ReportFilters = {}) {
+      const { where, params } = reportWhere({ ...filters, queue: undefined });
+      // A stale report can also be untriaged or need follow-up.
+      const row = db.prepare(`SELECT
+        count(*) FILTER (WHERE ${queueConditions.untriaged}) AS untriaged,
+        count(*) FILTER (WHERE ${queueConditions.followup}) AS followup,
+        count(*) FILTER (WHERE ${queueConditions.stale}) AS stale
+        FROM reports ${where}`).get(...params) as { untriaged: number; followup: number; stale: number };
+      return { ...row };
+    },
     trends(filters: ReportFilters = {}) {
       const { current, previous } = trendPeriods(filters);
       const days = new Map([...previous.days, ...current.days].map(day => [day.day, day]));
@@ -443,6 +467,22 @@ export function openStore(dir = process.env.PAPERCUTS_DATA_DIR ?? join(homedir()
     },
     get(id: string): Report | undefined {
       return toReport(get.get(id) as RawReportRow | undefined);
+    },
+    review(id: string, expected: Pick<Report, 'updated_at' | 'status' | 'human_note'>,
+      change: Pick<Report, 'status' | 'human_note'>): 'saved' | 'missing' | 'conflict' {
+      if (!isStatus(change.status)) throw new TypeError('Invalid report status');
+      // Keep a concurrent writer from changing the row between the conditional write and existence check.
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        const result = saveReview.run(change.status, change.human_note, new Date().toISOString(),
+          id, expected.updated_at, expected.status, expected.human_note);
+        const outcome = result.changes === 1 ? 'saved' : exists.get(id) ? 'conflict' : 'missing';
+        db.exec('COMMIT');
+        return outcome;
+      } catch (error) {
+        db.exec('ROLLBACK');
+        throw error;
+      }
     },
     setStatus(id: string, status: Status): boolean {
       if (!isStatus(status)) throw new TypeError('Invalid report status');

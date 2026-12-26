@@ -120,6 +120,7 @@ function syncList(next) {
     const region = main.querySelector(selector);
     return region && { selector, left: region.scrollLeft, top: region.scrollTop };
   });
+  const queuesOpen = main.querySelector('.reviewQueues')?.open;
   const visible = panel() && !panel().hidden;
   if (main.isEqualNode(next)) return;
   const active = document.activeElement;
@@ -147,6 +148,7 @@ function syncList(next) {
   for (const position of positions) {
     if (position) main.querySelector(position.selector)?.scrollTo(position.left, position.top);
   }
+  if (queuesOpen !== undefined) main.querySelector('.reviewQueues').open = queuesOpen;
   initQueue(visible);
   const target = link ? Array.from(main.querySelectorAll('a')).find(a => a.href === link)
     : copy ? Array.from(main.querySelectorAll('button.copy-id')).find(b => b.dataset.copyId === copy)
@@ -215,7 +217,7 @@ function dismissReceipt() {
 }
 
 async function refresh() {
-  if ((document.hidden && !receipt) || saving || polling) return;
+  if ((document.hidden && !receipt) || editing || saving || polling) return;
   const request = new AbortController();
   polling = request;
   try {
@@ -226,7 +228,7 @@ async function refresh() {
     if (!response.ok) throw new Error();
     if (response.status !== 204) {
       const page = new DOMParser().parseFromString(await response.text(), 'text/html');
-      if (request.signal.aborted) return;
+      if (request.signal.aborted || editing) return;
       const next = enhance(page.querySelector('main'));
       if (note) syncDetail(next, receipt);
       else syncList(next);
@@ -235,7 +237,7 @@ async function refresh() {
     }
     connection.textContent = '';
   } catch {
-    if (request.signal.aborted) return;
+    if (request.signal.aborted || editing) return;
     connection.textContent = 'Updates paused. Retrying automatically…';
     if (receipt) feedback(receipt.section, 'saving', 'Saved. Waiting for the latest value…');
   } finally {
@@ -368,7 +370,16 @@ function selectRow(row) {
     item.querySelector('.peek').setAttribute('aria-expanded', String(item === row && !panel().hidden));
   }
 }
+function canLeavePreview() {
+  if (saving) return false;
+  if (!editing) return true;
+  const message = panel().querySelector('.reviewMessage');
+  if (message.dataset.state !== 'conflict') message.textContent = 'Save or reset your changes before moving.';
+  message.scrollIntoView({block:'nearest'});
+  return false;
+}
 function closePreview() {
+  if (!canLeavePreview()) return;
   pending?.abort();
   panel().hidden = true;
   const row = main.querySelector('.selected');
@@ -376,7 +387,7 @@ function closePreview() {
   row?.querySelector('.peek').focus();
 }
 async function preview(row, focus = false) {
-  if (!row) return;
+  if (!row || !canLeavePreview()) return;
   pending?.abort();
   pending = new AbortController();
   const { signal } = pending;
@@ -410,8 +421,9 @@ async function preview(row, focus = false) {
       body.append(el);
     };
     add('h2', doc.querySelector('h1').textContent);
-    add('p', [row.querySelector('.tool'), row.querySelector('.state'), row.querySelector('time')].map(el => el?.textContent).filter(Boolean).join(' · '), 'meta');
-    for (const [label, selector] of [['Details','.detail-body pre'], ['Human note','.human-note p.details'], ['Resolution','.completion-comment .details']]) {
+    add('p', [row.querySelector('.tool'), doc.querySelector('.status-current'), row.querySelector('time')].map(el => el?.textContent).filter(Boolean).join(' · '), 'meta');
+    reviewEditor(body, doc, row);
+    for (const [label, selector] of [['Details','.detail-body pre'], ['Resolution','.completion-comment .details']]) {
       const value = doc.querySelector(selector)?.textContent;
       if (!value) continue;
       add('h3', label);
@@ -425,6 +437,7 @@ async function preview(row, focus = false) {
 }
 function initQueue(restore = false) {
   if (!panel()) return;
+  showViews();
   for (const button of main.querySelectorAll('.peek,.density')) button.hidden = false;
   density(setting('compact') === 'true');
   const items = rows();
@@ -433,6 +446,7 @@ function initQueue(restore = false) {
   else selectRow(row);
 }
 if (refine) {
+  if (panel()) window.addEventListener('beforeunload', protectDraft);
   refine.open = setting('filters') === 'true';
   refine.ontoggle = () => setting('filters', String(refine.open));
   const resume = setting('return') === location.href;
@@ -442,7 +456,7 @@ if (refine) {
     setting('return', '');
   }
   initQueue(resume && !narrow.matches);
-  narrow.onchange = () => { if (panel()) initQueue(!narrow.matches); if (narrow.matches && panel()) panel().hidden = true; };
+  narrow.onchange = () => { if (editing || saving) return; if (panel()) initQueue(!narrow.matches); if (narrow.matches && panel()) panel().hidden = true; };
   main.addEventListener('click', event => {
     const el = event.target;
     const link = el.closest('.summary a, .previewBody a');
@@ -461,7 +475,9 @@ if (refine) {
     if (el.closest('.prevPeek,.nextPeek')) movePreview(el.closest('.nextPeek') ? 1 : -1);
   });
   document.addEventListener('keydown', event => {
-    if (event.ctrlKey || event.metaKey || event.altKey || event.isComposing || event.target.matches('input,select,textarea')) return;
+    if (event.ctrlKey || event.metaKey || event.altKey || event.isComposing) return;
+    if (event.key !== 'Escape' && event.target.matches('input,select,textarea')) return;
+    if ((editing || saving) && event.key === '/') return;
     if (event.key === '/') {
       event.preventDefault();
       if (narrow.matches && panel() && !panel().hidden) closePreview();
@@ -472,7 +488,7 @@ if (refine) {
     if (event.key === 'Escape' && !panel().hidden) closePreview();
     if (event.key === 'j' || event.key === 'k') movePreview(event.key === 'j' ? 1 : -1);
     if (event.key === 'Tab' && narrow.matches && !panel().hidden) {
-      const controls = panel().querySelectorAll('button:enabled,a');
+      const controls = panel().querySelectorAll('button:enabled,a,input:enabled,select:enabled');
       const first = controls[0], last = controls[controls.length-1];
       if (event.shiftKey ? event.target === first : event.target === last) {
         event.preventDefault();

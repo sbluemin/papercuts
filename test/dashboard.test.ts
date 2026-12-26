@@ -649,6 +649,20 @@ describe('dashboard', () => {
     }
   });
 
+  it('requires dashboard authorization and rejects stale or invalid combined reviews', async () => {
+    const item = store.create({tool:'Review',kind:'other',summary:'Check one report'});
+    const path = '/reports/' + item.id + '/review';
+    const fields = { csrf:await csrf(), updated:item.updated_at, priorStatus:'new', priorNote:'', status:'reviewing', note:'Ready' };
+    assert.equal((await post(path, {...fields, csrf:''})).status,403);
+    assert.equal((await post(path, fields, {origin:'https://example.com'})).status,403);
+    assert.equal((await post(path, {...fields, note:'a'.repeat(201)})).status,400);
+    assert.equal((await post(path, {...fields, status:'unknown'})).status,400);
+    assert.equal((await post(path, fields)).status,204);
+    assert.equal((await post(path, {...fields,note:'Outdated'})).status,409);
+    assert.equal(store.get(item.id)?.human_note,'Ready');
+    assert.equal((await raw(base + '/?queue=unknown')).status,400);
+  });
+
   it('rejects invalid port options', async () => {
     await assert.rejects(startDashboard({ store, port: -1 }), RangeError);
     await assert.rejects(startDashboard({ store, port: 70000 }), RangeError);
