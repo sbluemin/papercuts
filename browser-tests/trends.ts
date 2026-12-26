@@ -50,6 +50,15 @@ test('compare adjacent periods, daily counts, open tools and measured units', { 
     assert.equal(await page.locator('.currentCount').first().textContent(),String(total));
     assert.equal(await page.locator('.trend-effect').count(),3);
     assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
+    if (width === 390) {
+      const strip = page.locator('.trend-scroll');
+      assert.ok(await strip.evaluate(el => el.scrollLeft > 0));
+      await strip.evaluate(el => { el.scrollLeft = 110; });
+      store.create({tool:'Probe',kind:'missing',summary:'Outside the selected range'});
+      await page.locator('[name=tool] option[value=Probe]').waitFor({state:'attached'});
+      assert.equal(await strip.evaluate(el => el.scrollLeft),110);
+      await strip.evaluate(el => { el.scrollLeft = el.scrollWidth; });
+    }
     if (process.env.PAPERCUTS_SCREENSHOTS && width!==320) await page.screenshot({fullPage:true,path:join(process.env.PAPERCUTS_SCREENSHOTS,'trends-'+width+'.png')});
     for (const selector of ['[data-day="2026-03-28"] .current-day','[data-day="2026-03-28"] .previous-day','a.tool-open','.trend-effect[data-metric=duration] a']) {
       const anchor = page.locator(selector).first();
