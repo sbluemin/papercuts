@@ -1,3 +1,4 @@
+import { recordings, limits, viewport, serverOnly } from '../fixtures/issue-reports.ts';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
@@ -69,10 +70,10 @@ test('MCP negotiates a supported version and discovers reporting and processing 
   assert.equal(replies[2].result.serverInfo.name, 'papercuts');
   const tools = replies[3].result.tools;
   assert.deepEqual(tools.map((tool: { name: string }) => tool.name),
-    ['report_papercut', 'list_papercuts', 'get_papercut', 'update_papercut', 'aggregate_papercuts', 'impact_summary_papercuts', 'repeat_papercuts']);
+    ['report_papercut', 'list_papercuts', 'get_papercut', 'update_papercut', 'aggregate_papercuts', 'impact_summary_papercuts', 'repeat_papercuts', 'list_issues', 'get_issue', 'merge_issues', 'split_issue', 'resolve_issue']);
   assert.deepEqual(tools[4].annotations, { readOnlyHint: true, openWorldHint: false });
   assert.deepEqual(Object.keys(tools[4].inputSchema.properties), ['status', 'kind', 'q', 'tool', 'from', 'to', 'summary', 'age', 'outcome', 'measurement', 'note']);
-  for (const tool of tools.slice(5)) {
+  for (const tool of tools.slice(5,7)) {
     assert.deepEqual(tool.annotations, tools[4].annotations);
     assert.deepEqual(tool.inputSchema, tools[4].inputSchema);
   }
@@ -611,8 +612,12 @@ test('read-only impact and repeat tools share exact filters and omit private tex
   assert.equal(impact.measured, 1);
   assert.equal(impact.worsened, 1);
   assert.equal(impact.toolCallsByUnit[0].direction, 'increased');
-  assert.deepEqual(repeats, { repeatGroups: 1, repeats: [{ ...input, total: 2 }] });
-  assert.deepEqual(open, { repeatGroups: 0, repeats: [] });
+  assert.equal(repeats.candidatePairs, 3);
+  assert.equal(repeats.candidates[0].match, 'exact');
+  assert.deepEqual({ repeatGroups: repeats.repeatGroups, repeats: repeats.repeats }, { repeatGroups: 1, repeats: [{ ...input, total: 2 }] });
+  assert.equal(open.repeatGroups, 0);
+  assert.deepEqual(open.repeats, []);
+  assert.equal(open.candidates[0].match, 'similar');
   assert.equal(list.length, 1);
   assert.equal(list[0].id, id);
   assert.equal(aggregate.total, 1);
@@ -622,4 +627,141 @@ test('read-only impact and repeat tools share exact filters and omit private tex
     const errors = await processReports(dir, invalid.map(args => [name, args]));
     for (const error of errors) assert.equal(error.isError, true);
   }
+});
+
+test('local candidates preserve aliases and distinguish multilingual symptoms across kinds and tools', async t => {
+  const dir = await temporaryDir(t);
+  const store = openStore(dir);
+  t.after(() => store.close());
+  const names = ['demo-canvas computer','demo-canvas.computer','demo_canvas.computer','mcp__demo_canvas__computer'];
+  const ids = names.map(tool => store.create({ tool, kind: 'failure', summary: 'Keyboard focus lost' }).id);
+  const videos = ['GIF 녹화 영상 제출 거절', 'Recording submission rejected', 'GIF 동영상 반려', 'Cannot submit video', '녹화 파일 거부'];
+  for (const [i, summary] of videos.entries()) store.create({
+    tool: i % 2 ? 'demo-recorder.stop' : 'studio.submit_asset', kind: i % 2 ? 'failure' : 'confusing',
+    summary, details: 'demo-recorder.stop → submit_asset (asset_format_invalid)',
+  });
+  for (const summary of ['증거 3개 제한 누락', 'Missing evidence limit of 3'])
+    store.create({ tool: 'studio.submit_asset', kind:'missing', summary });
+  store.create({ tool:'demo-viewer.act', kind:'confusing', summary:'SVG 첨부 성공 후 0개 표시' });
+  store.create({ tool:'act(upload)', kind:'failure', summary:'SVG upload succeeded but shows 0' });
+  store.create({ tool:'demo-canvas.computer', kind:'failure', summary:'Sketch attachment failed' });
+  const [filtered, all] = await successfulCalls(dir, [
+    ['list_issues',{tool:names[3]}],['list_issues'],
+  ]);
+  assert.equal(filtered.total,5);
+  assert.equal(all.total,14);
+  const items = store.issues();
+  assert.deepEqual(ids.map(id => store.get(id)!.tool), names);
+  for (const issue of items) {
+    const expected = ids.includes(issue.id) ? 3 : videos.includes(issue.summary) ? 4 : issue.summary.startsWith('Sketch') ? 0 : 1;
+    assert.equal(issue.candidates.length, expected, issue.summary);
+    for (const candidate of issue.candidates) {
+      assert.equal(candidate.match, ids.includes(issue.id) ? 'exact' : 'similar');
+      assert.equal(videos.includes(candidate.summary), videos.includes(issue.summary));
+    }
+  }
+  if (process.env.PAPERCUTS_TEST_TRACE) console.log(items.map(i => [i.reports[0].tool, i.tools[0], i.summary, i.candidates[0]?.match, i.candidates.length]));
+});
+
+test('stdio issue lifecycle keeps history, counts one measured fix and flags recurrence only after linking', async t => {
+  const dir = await temporaryDir(t);
+  async function file() {
+    const [result] = await processReports(dir, [['report_papercut',example]]);
+    assert.equal(result.isError,false);
+    return { id: result.content[0].text.split(' ').at(-1), suggestion: result.content[1] && JSON.parse(result.content[1].text) };
+  }
+  const { id } = await file();
+  const second = await file();
+  assert.equal(second.suggestion.confirmed,false);
+  assert.equal(second.suggestion.candidates[0].id,id);
+  const [, merged, , fixed, impact] = await successfulCalls(dir, [
+    ['merge_issues',{ id,source:second.id }], ['get_issue',{id:second.id}],
+    ['resolve_issue',{id,completion_comment:'Fixed',cause:'Retry',resolution:'Cache',prevention:'Replay',impact:measured}],
+    ['get_issue',{id}], ['impact_summary_papercuts'],
+  ]);
+  assert.equal(merged.count,2);
+  assert.equal(fixed.open,0);
+  assert.equal(impact.measured,1);
+  assert.equal(impact.toolCallsByUnit[0].savedTotal,4);
+  const third = await file();
+  assert.equal(third.suggestion.candidates[0].possible_recurrence,true);
+  const [before,, recurrent,, split,, ,final, original] = await successfulCalls(dir,[
+    ['get_issue',{id}],['merge_issues',{id,source:third.id}],['get_issue',{id}],
+    ['split_issue',{id,report_id:third.id}],['get_issue',{id}],
+    ['merge_issues',{id,source:third.id}],['resolve_issue',{id,completion_comment:'Reviewed recurrence'}],
+    ['get_issue',{id}],['get_papercut',{id}],
+  ]);
+  assert.deepEqual([before.status,recurrent.status,split.status,final.status],['resolved','recurrent','resolved','resolved']);
+  assert.deepEqual(final.resolutions.map(h => h.record.completion_comment),['Fixed','Reviewed recurrence']);
+  assert.equal(original.resolution,'Cache');
+  assert.equal(final.count,3);
+  if (process.env.PAPERCUTS_TEST_TRACE) console.log(JSON.stringify({merged:merged.count,measured:impact.measured,saved:impact.toolCallsByUnit[0].savedTotal,
+    suggestion:third.suggestion,afterMerge:recurrent.status,afterSplit:split.status,final:final.resolutions},null,2));
+});
+
+test('legacy data upgrade leaves receipt rows intact at 138 reports, 59 open and zero raw repeats', async t => {
+  const dir = await temporaryDir(t);
+  const store = openStore(dir);
+  const ids = [];
+  for (let i = 0; i < 138; i++) {
+    const { id } = store.create({ tool: i === 0 ? 'mcp__sample_server__send' : 'sample-server.send',
+      kind:'failure',summary: i === 0 ? 'Archive refused E509' : 'Case ' + i });
+    ids.push(id);
+    if (i < 79) store.resolve(id,{completion_comment:'Legacy ' + i});
+  }
+  store.close();
+  const db = new DatabaseSync(join(dir,'reports.sqlite'));
+  db.exec('DROP TABLE completions; DROP TABLE issue_links');
+  const before = db.prepare('SELECT * FROM reports ORDER BY id').all();
+  const [all, repeats, first] = await successfulCalls(dir,[
+    ['list_issues',{mcp:'sample_server'}], ['repeat_papercuts'], ['get_issue',{id:ids[0]}],
+  ]);
+  assert.equal(all.total,138);
+  assert.equal(before.filter(r => r.status !== 'resolved').length,59);
+  assert.equal(repeats.repeatGroups,0);
+  assert.equal(first.resolutions[0].record.completion_comment,'Legacy 0');
+  assert.deepEqual(db.prepare('SELECT * FROM reports ORDER BY id').all(),before);
+  const [filed] = await processReports(dir,[['report_papercut',{tool:'sample-server send',kind:'other',summary:'E509 발생'}]]);
+  assert.equal(JSON.parse(filed.content[1].text).candidates[0].possible_recurrence,true);
+  const invalid = await processReports(dir,[
+    ['merge_issues',{id:ids[0],source:ids[0]}],
+    ['split_issue',{id:ids[0],report_id:ids[1]}],
+    ['resolve_issue',{id:ids[0],completion_comment:'Already resolved'}],
+    ['resolve_issue',{id:ids[90],completion_comment:'Invalid',cause:'Incomplete'}],
+  ]);
+  assert.ok(invalid.every(r => r.isError));
+  assert.deepEqual(db.prepare('SELECT * FROM reports WHERE id IN (SELECT id FROM reports ORDER BY rowid LIMIT 138) ORDER BY id').all(),before);
+  db.close();
+});
+
+test('compound references and bilingual symptoms match only their intended group on existing and new receipts', async t => {
+  const dir = await temporaryDir(t);
+  const store = openStore(dir);
+  t.after(() => store.close());
+  const groups = [recordings,limits,viewport,[serverOnly]];
+  const fixtures = groups.flat();
+  for (const group of groups) store.create(group[0]);
+  const responses = await processReports(dir, groups.flatMap(group =>
+    group.slice(1).map(input => ['report_papercut',input] as [string,unknown])));
+  for (const response of responses) {
+    assert.equal(response.isError,false);
+    assert.equal(JSON.parse(response.content[1].text).confirmed,false);
+  }
+  const items = store.issues();
+  assert.equal(items.length,fixtures.length);
+  for (const issue of items) {
+    const input = fixtures.find(f => f.summary === issue.summary)!;
+    const group = groups.find(g => g.includes(input))!;
+    const saved = store.get(issue.id)!;
+    assert.deepEqual([saved.tool,saved.kind,saved.summary,saved.details],[input.tool,input.kind,input.summary,input.details ?? null]);
+    assert.deepEqual(issue.candidates.map(c => c.summary).sort(), group.filter(f => f !== input).map(f => f.summary).sort(),issue.summary);
+    assert.ok(issue.candidates.every(c => c.match === 'similar'));
+    if (process.env.PAPERCUTS_TEST_TRACE) console.log(JSON.stringify({input, tools:issue.tools, mcps:issue.mcps,
+      matches:issue.candidates.map(c => c.match), reasons:issue.candidates[0]?.reasons, preserved:true}));
+  }
+  const [a,b,c,d] = await successfulCalls(dir,[
+    ['list_issues',{mcp:'demo-recorder'}], ['list_issues',{mcp:'demo-review'}],
+    ['list_issues',{mcp:'demo_canvas'}], ['list_issues',{mcp:'demo-recorder',tool:'demo-review:submit_asset'}],
+  ]);
+  assert.deepEqual([a.total,b.total,c.total,d.total],[4,6,3,0]);
 });

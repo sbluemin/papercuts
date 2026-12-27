@@ -1,3 +1,4 @@
+import { recordings, limits, viewport, serverOnly } from '../fixtures/issue-reports.ts';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
@@ -345,6 +346,7 @@ function callMcp(dir: string, name: string, args: object) {
   });
   const result = JSON.parse(output.trim().split('\n').at(-1)!).result;
   assert.equal(result.isError, false);
+  return result.content[0].text;
 }
 
 test('live lists, filters and a draft follow MCP writes and repeated resolutions', { timeout: 60_000 }, async t => {
@@ -922,4 +924,136 @@ test('explore synthetic reports, keep pending filters during polling and return 
   await page.getByText('No matching reports').waitFor();
   await page.getByText('Reset', { exact: true }).click();
   assert.equal(await page.locator('.report').count(), 9);
+});
+
+test('issues share confirmed links, splits, resolution and recurrence with stdio MCP', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'issues-'));
+  const store = openStore(dir);
+  const dashboard = await startDashboard({store,port:0,dataLabel:'Synthetic reports'});
+  const browser = await chromium.launch();
+  t.after(async () => {
+    await browser.close();
+    await dashboard.close();
+    store.close();
+    rmSync(dir,{recursive:true,force:true});
+  });
+  const page = await browser.newPage({viewport:{width:1320,height:940}});
+  page.setDefaultTimeout(5000);
+  const base = {tool:'demo-recorder.stop',kind:'failure',summary:'GIF recording rejected on submission',
+    details:'Submission returned asset_format_invalid after recording.'} as const;
+  store.create({tool:'demo-viewer.act',kind:'confusing',summary:'SVG upload succeeds but shows zero files'});
+  store.create({tool:'demo-canvas.computer',kind:'failure',summary:'Sketch attachment failed'});
+  store.create({tool:'studio.submit_asset',kind:'missing',summary:'Missing evidence limit in tool description'});
+  const {id} = store.create(base);
+  const get = () => JSON.parse(callMcp(dir,'get_issue',{id}));
+  callMcp(dir,'resolve_issue',{id,completion_comment:'Updated the submission instructions.'});
+  const second = store.create({...base,tool:'studio.submit_asset',summary:'녹화 영상 제출 거절'});
+  await page.goto(dashboard.url);
+  await page.getByRole('link',{name:'Issues',exact:true}).click();
+  await page.selectOption('[name=mcp]','demo-recorder');
+  await page.selectOption('[name=tool]',base.tool);
+  await page.getByRole('button',{name:'Filter'}).click();
+  await page.getByText('1 issue',{exact:true}).waitFor();
+  await page.getByText('Merge into this issue').click();
+  await page.locator('#issue .is-recurrent').waitFor();
+  assert.equal(get().status,'recurrent');
+  await page.getByText('Split',{exact:true}).last().click();
+  await page.getByText('Linked reports (1)').waitFor();
+  assert.equal(get().count,1);
+  callMcp(dir,'merge_issues',{id,source:second.id});
+  callMcp(dir,'report_papercut',{...base,summary:'GIF video cannot be submitted'});
+  await page.reload();
+  await page.getByText('Linked reports (2)').waitFor();
+  await page.getByText('Duplicate review (1)').waitFor();
+  await page.evaluate(() => scrollTo(0,0));
+  if (process.env.PAPERCUTS_SCREENSHOTS)
+    await page.screenshot({path:join(process.env.PAPERCUTS_SCREENSHOTS,'issues.png'),fullPage:true});
+  await page.setViewportSize({width:375,height:812});
+  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  await page.getByText('Resolve 1 open report').click();
+  await page.fill('[name=comment]','Reviewed independently');
+  await page.getByRole('button',{name:'Resolve issue'}).click();
+  await page.getByText('Reviewed independently').waitFor();
+  assert.equal(get().status,'resolved');
+  assert.equal(get().resolutions.length,2);
+  await page.locator('#issue a[href^="/reports/"]').first().click();
+  await page.getByText('View issue').waitFor();
+  assert.equal(JSON.parse(callMcp(dir,'get_papercut',{id})).summary,base.summary);
+});
+
+test('compound MCP filters, duplicate inbox and stale issue confirmation agree with stdio', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'issues-confirm-'));
+  const store = openStore(dir);
+  const dashboard = await startDashboard({store,port:0,dataLabel:'Isolated bilingual reports'});
+  const browser = await chromium.launch();
+  t.after(async () => {
+    await browser.close();
+    await dashboard.close();
+    store.close();
+    rmSync(dir,{recursive:true,force:true});
+  });
+  const ids = [...recordings,...limits,...viewport,serverOnly].map(input => store.create(input).id);
+  const page = await browser.newPage({viewport:{width:1340,height:1020}});
+  page.setDefaultTimeout(5000);
+  const url = dashboard.url + 'issues';
+  const take = async (name: string) => {
+    if (process.env.PAPERCUTS_SCREENSHOTS) await page.screenshot({
+      path:join(process.env.PAPERCUTS_SCREENSHOTS,name+'.png'),fullPage:true,
+    });
+  };
+  const list = page.locator('nav[aria-label="Issues"] a');
+  for (const filter of [
+    {mcp:'demo-recorder'}, {mcp:'demo-review'}, {mcp:'demo-canvas'},
+    {tool:'demo-recorder.stop'}, {tool:'demo-review.submit_asset'},
+    {mcp:'demo-recorder',tool:'demo-review.submit_asset'},
+  ]) {
+    await page.goto(url);
+    for (const [name,value] of Object.entries(filter)) await page.selectOption('[name='+name+']',value);
+    await page.getByRole('button',{name:'Filter'}).click();
+    const actual = await list.evaluateAll(nodes => nodes.map(n => new URL((n as SVGAnchorElement).href).searchParams.get('id')).sort());
+    const expected = JSON.parse(callMcp(dir,'list_issues',filter)).issues.map((i:{id:string}) => i.id).sort();
+    assert.deepEqual(actual,expected);
+    if (filter.mcp && filter.tool) assert.equal(actual.length,0);
+    else if (filter.mcp === 'demo-canvas') assert.deepEqual(actual,ids.slice(7).sort());
+    else {
+      assert.ok(ids.slice(0,4).every(id => actual.includes(id)));
+      assert.equal(actual.length,(filter.mcp ?? filter.tool)!.startsWith('demo-recorder') ? 4 : 6);
+    }
+    if (process.env.PAPERCUTS_TEST_TRACE) console.log({filter, browser:actual.length, mcp:expected.length, identicalIDs:true});
+  }
+  await page.goto(url);
+  await page.getByText('Duplicate inbox (9)').click();
+  assert.equal(await list.count(),9);
+  assert.equal(await list.filter({hasText:serverOnly.summary}).count(),0);
+  await list.filter({hasText:viewport[0].summary}).click();
+  await page.getByText('Duplicate review (1)').waitFor();
+  await page.evaluate(() => scrollTo(0,0));
+  await take('inbox-review');
+  const id = ids[7];
+  const read = () => JSON.parse(callMcp(dir,'get_issue',{id}));
+  await page.getByText('Resolve 1 open report',{exact:true}).click();
+  await page.fill('[name=comment]','Only saw one occurrence');
+  callMcp(dir,'merge_issues',{id,source:ids[8]});
+  const response = page.waitForResponse(r => r.url().endsWith('/issue') && r.request().method() === 'POST');
+  await page.getByRole('button',{name:'Resolve issue'}).click();
+  assert.equal((await response).status(),409);
+  const conflict = read();
+  assert.equal(conflict.open,2);
+  assert.equal(conflict.resolutions.length,0);
+  await page.getByText('Review current reports').click();
+  await page.getByText('Resolve 2 open reports').click();
+  await page.fill('[name=comment]','Reviewed both occurrences');
+  await page.getByRole('button',{name:'Resolve issue'}).click();
+  await page.getByText('Reviewed both occurrences').waitFor();
+  assert.equal(read().open,0);
+  if (process.env.PAPERCUTS_TEST_TRACE) console.log('1 displayed → MCP merged another → HTTP 409, 2 open, 0 completions → refreshed and confirmed 2 → 0 open');
+  callMcp(dir,'resolve_issue',{id:ids[0],completion_comment:'Reviewed the recording format and resubmitted.'});
+  callMcp(dir,'report_papercut',{...recordings[1],summary:'GIF submission rejected again after retry'});
+  const next = store.issues().find(i => i.summary.endsWith('again after retry'))!;
+  callMcp(dir,'merge_issues',{id:ids[0],source:next.id});
+  await page.goto(url+'?mcp=demo-recorder&review=1&id='+ids[0]);
+  await page.locator('#issue .is-recurrent').waitFor();
+  await page.getByText('Linked reports (2)').waitFor();
+  assert.equal(await list.count(),4);
+  await take('compound-review');
 });

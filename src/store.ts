@@ -1,3 +1,4 @@
+import { snapshot, issueIndex, type History } from './issues.ts';
 import { randomUUID } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -259,6 +260,21 @@ export function openStore(dir = process.env.PAPERCUTS_DATA_DIR ?? join(homedir()
       BEGIN
         UPDATE reports SET impact_json = NULL WHERE id = NEW.id;
       END;`);
+    // Singleton issues are implicit. Existing receipts remain untouched.
+    const initial = !db.prepare("SELECT 1 FROM sqlite_schema WHERE name='completions'").get();
+    db.exec(`CREATE TABLE IF NOT EXISTS issue_links (
+      receipt TEXT PRIMARY KEY REFERENCES reports(id), anchor TEXT NOT NULL REFERENCES reports(id)
+    ) STRICT;
+    CREATE TABLE IF NOT EXISTS completions (
+      report_id TEXT NOT NULL, at TEXT NOT NULL, through INTEGER NOT NULL, record TEXT NOT NULL
+    ) STRICT;
+    CREATE INDEX IF NOT EXISTS completions_report ON completions(report_id);`);
+    if (initial) db.exec(`INSERT INTO completions SELECT id, updated_at,
+      coalesce((SELECT max(rowid) FROM reports WHERE created_at <= r.updated_at),0),
+      json_object('completion_comment',completion_comment,'completion_outcome',completion_outcome,
+        'cause',cause,'resolution',resolution,'prevention',prevention,'impact',json(CASE WHEN json_valid(impact_json) THEN impact_json END))
+      FROM reports r WHERE (status='resolved' OR completion_comment IS NOT NULL OR resolution IS NOT NULL)
+        AND NOT EXISTS (SELECT 1 FROM completions WHERE report_id=r.id);`);
     db.exec('COMMIT');
   } catch (error) {
     db.close();
@@ -328,7 +344,86 @@ export function openStore(dir = process.env.PAPERCUTS_DATA_DIR ?? join(homedir()
     }
     return { outcomes, measured, worsened };
   }
+  function transaction<T>(operation: () => T, write = true): T {
+    db.exec(write ? 'BEGIN IMMEDIATE' : 'BEGIN');
+    try {
+      const value = operation();
+      db.exec('COMMIT');
+      return value;
+    } catch (error) {
+      db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+  function issues(filters: ReportFilters = {}, focus?: string) {
+    const { where, params } = reportWhere(filters);
+    const [rows, events] = transaction(() => [
+      db.prepare(`SELECT reports.*, rowid AS seq,
+        coalesce((SELECT anchor FROM issue_links WHERE receipt=id),id) AS anchor
+        FROM reports ${where} ORDER BY created_at, rowid`).all(...params),
+      db.prepare('SELECT * FROM completions ORDER BY rowid').all(),
+    ] as const, false);
+    return issueIndex(rows.map(row => ({ ...toReport(row as RawReportRow)!, seq: Number(row.seq), anchor: String(row.anchor) })),
+      events.map(row => ({ ...row, record: JSON.parse(String(row.record)) } as History)), focus);
+  }
+  const members = db.prepare(`SELECT id, status FROM reports WHERE
+    coalesce((SELECT anchor FROM issue_links WHERE receipt=id),id)=?`);
+  const membership = (id: string) => members.all(id) as { id: string; status: Status }[];
+  const link = db.prepare('INSERT OR REPLACE INTO issue_links VALUES (?,?)');
+  function remember(id: string, now: string, record: Partial<Resolution>) {
+    db.prepare('INSERT INTO completions SELECT ?, ?, max(rowid), ? FROM reports')
+      .run(id, now, JSON.stringify(record));
+  }
+  function resolveOne(id: string, record: Resolution) {
+    const now = new Date().toISOString();
+    if (record.cause === undefined) {
+      if (!resolveWithoutFix.run(record.completion_comment, now, id).changes) return false;
+    } else {
+      const impact = record.impact && validateImpact(record.impact, { allowCategory: true });
+      if (record.impact && !impact) throw new TypeError('Invalid impact record');
+      if (!resolveWithFix.run(record.cause, record.resolution, record.prevention, now, id).changes) return false;
+      setImprovement.run(record.completion_comment, impact ? JSON.stringify(impact) : null, id);
+    }
+    remember(id, now, record);
+    return true;
+  }
   return {
+    issues,
+    merge(id: string, source: string, expected?: string) {
+      return transaction(() => {
+        const incoming = membership(source);
+        if (expected !== undefined && expected !== snapshot(membership(id)) + '.' + snapshot(incoming)) return false;
+        if (id === source || !incoming.length || !members.get(id)) return false;
+        for (const row of incoming) link.run(row.id, id);
+        return true;
+      });
+    },
+    split(id: string, receipt: string, expected?: string) {
+      return transaction(() => {
+        const rows = membership(id);
+        if (expected !== undefined && expected !== snapshot(rows)) return false;
+        if (rows.length < 2 || !rows.some(r => r.id === receipt)) return false;
+        const anchor = id === receipt ? rows.find(r => r.id !== receipt)!.id : id;
+        for (const row of rows) link.run(row.id, row.id === receipt ? receipt : anchor);
+        return true;
+      });
+    },
+    resolveIssue(id: string, record: Resolution, expected?: string) {
+      return transaction(() => {
+        const rows = membership(id);
+        if (expected !== undefined && expected !== snapshot(rows)) return false;
+        const open = rows.filter(r => r.status !== 'resolved');
+        if (!open.length) return false;
+        // Attach the fix to one open occurrence. Leave earlier completions intact.
+        const owner = open.find(r => r.id === id) ?? open[0];
+        resolveOne(String(owner.id), record);
+        for (const row of open) if (row !== owner) update.run('resolved', new Date().toISOString(), row.id);
+        return true;
+      });
+    },
+    resolve(id: string, record: Resolution) {
+      return transaction(() => resolveOne(id, record));
+    },
     repetitions,
     resolutionSummary,
     queues(filters: ReportFilters = {}) {
@@ -476,6 +571,8 @@ export function openStore(dir = process.env.PAPERCUTS_DATA_DIR ?? join(homedir()
       try {
         const result = saveReview.run(change.status, change.human_note, new Date().toISOString(),
           id, expected.updated_at, expected.status, expected.human_note);
+        if (result.changes && change.status === 'resolved' && expected.status !== 'resolved')
+          remember(id, new Date().toISOString(), {});
         const outcome = result.changes === 1 ? 'saved' : exists.get(id) ? 'conflict' : 'missing';
         db.exec('COMMIT');
         return outcome;
@@ -486,36 +583,16 @@ export function openStore(dir = process.env.PAPERCUTS_DATA_DIR ?? join(homedir()
     },
     setStatus(id: string, status: Status): boolean {
       if (!isStatus(status)) throw new TypeError('Invalid report status');
-      return update.run(status, new Date().toISOString(), id).changes === 1;
+      return transaction(() => {
+        const now = new Date().toISOString();
+        const previous = get.get(id);
+        if (!update.run(status, now, id).changes) return false;
+        if (status === 'resolved' && previous?.status !== 'resolved') remember(id, now, {});
+        return true;
+      });
     },
     setHumanNote(id: string, note: string | null): boolean {
       return updateNote.run(note, new Date().toISOString(), id).changes === 1;
-    },
-    resolve(id: string, record: Resolution): boolean {
-      if (record.cause === undefined) {
-        return resolveWithoutFix.run(record.completion_comment, new Date().toISOString(), id).changes === 1;
-      }
-      let impactJson: string | null = null;
-      if (record.impact !== undefined) {
-        const normalized = validateImpact(record.impact, { allowCategory: true });
-        if (!normalized) throw new TypeError('Invalid impact record');
-        impactJson = JSON.stringify(normalized);
-      }
-      // The legacy compatibility triggers clear completion and impact data on every fix update, even for identical text.
-      db.exec('BEGIN IMMEDIATE');
-      try {
-        const result = resolveWithFix.run(record.cause, record.resolution, record.prevention, new Date().toISOString(), id);
-        if (result.changes !== 1) {
-          db.exec('ROLLBACK');
-          return false;
-        }
-        setImprovement.run(record.completion_comment, impactJson, id);
-        db.exec('COMMIT');
-        return true;
-      } catch (error) {
-        db.exec('ROLLBACK');
-        throw error;
-      }
     },
     close(): void { db.close(); },
   };
