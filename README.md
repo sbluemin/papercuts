@@ -13,6 +13,21 @@ claude plugin install papercuts@papercuts
 
 Start a new Claude Code session. No npm package or runtime dependency install is needed.
 
+## Review issues locally
+
+Open **Issues** in the dashboard or **View issue** on a receipt. Filter by MCP and tool, select an issue and compare **Duplicate review** with **Linked reports**. Expand **Conditions** or follow a report link for the original text and human feedback. **Merge into this issue** moves every occurrence of the other issue. **Split** detaches one occurrence. The server links show issue and report counts across the database. A report naming multiple servers counts once under each server. Colon, slash, dot and space can qualify actions. Use a spaced slash or plus between tools. A standalone hyphenated server name is also indexed. **Duplicate inbox** narrows the current filters to issues with candidates.
+
+Refresh the Issues page after changes from another client. If a report was added, removed or changed status while a form was open, the dashboard rejects the stale action. Follow **Review current reports** and confirm again after checking the affected reports.
+
+Each receipt starts as a separate issue. The issue ID is a representative receipt. Neither exact nor similar matches are automatically linked. The local matcher normalizes MCP prefixes, server separators and action suffixes, then compares structured identifiers and overlapping symptom words, including common Korean and English terms. Scores rank suggestions and are not probabilities. The original report fields, exact filters and raw repeat groups are preserved.
+
+- `report_papercut` keeps the receipt in the first text item. A second item lists up to ten unconfirmed candidates when available. `repeat_papercuts` adds a count and up to twenty candidate pairs across distinct issues. An exact candidate has the same normalized tool, kind and summary.
+- `list_issues` accepts optional `mcp`, `tool`, `limit` and `offset`. Use `get_issue` with any member's `id` to see occurrences, first and latest dates, candidate reasons and resolution history.
+- After review, call `merge_issues` with the destination `id` and `source` issue ID. Call `split_issue` with `id` and `report_id` to detach a receipt. If the representative is detached, query a remaining member for the group's new ID.
+- `resolve_issue` takes the current issue `id`, a `completion_comment` and the same optional four fix fields as `update_papercut`. It closes open reports in one transaction and saves the fix on one open receipt so its impact is counted once. Earlier resolutions remain in history. The dashboard supports a no-change completion. A new report after a resolution can be a possible recurrence. Linking it marks the issue recurrent while that occurrence remains open.
+
+Issue links and completion snapshots live in the same local SQLite file. Upgrading imports the last available legacy completion using the report update time. Earlier overwritten history cannot be recovered. The Issues view compares pairs in memory and is intended for local collections.
+
 ## File a report
 
 Ask Claude explicitly, for example:

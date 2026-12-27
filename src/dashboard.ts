@@ -1,3 +1,4 @@
+import { issueView, issueCss } from './issue-view.ts';
 import { reviewCss } from './review.ts';
 import { trends, trendCss } from './trends.ts';
 import { inboxCss } from './inbox.ts';
@@ -169,7 +170,8 @@ ${live ? '<script defer src="/assets/dashboard.js"></script>' : ''}
 <body>
 <div class="wrap">
 <header class="top">
-<a class="mark" href="/">Papercuts</a>
+<div class="brand-nav"><a class="mark" href="/">Papercuts</a>
+<a href="/issues">Issues</a></div>
 <p class="tag">Friction your tools ran into, saved on this machine.</p>
 </header>
 <div id="connection" class="feedback" role="alert"></div>
@@ -471,7 +473,7 @@ function renderDetail(r: Report, csrf: string, saved: Status | 'note' | null, da
   const buttons = statuses.map(s => s === st
     ? `<button type="button" disabled aria-current="true" class="status-current" data-status="${s}">${esc(statusLabel[s])}</button>`
     : `<button type="submit" name="status" value="${s}" data-status="${s}">${s === 'resolved' ? 'Mark resolved' : s === 'reviewing' ? 'Start reviewing' : 'Reopen as new'}</button>`).join('');
-  const body = `<div class="detail-nav"><nav class="back" aria-label="Back"><a href="/${suffix}">${query ? 'Back to reports' : 'All reports'}</a></nav>${navigation}</div>
+  const body = `<div class="detail-nav"><nav class="back" aria-label="Back"><a href="/${suffix}">${query ? 'Back to reports' : 'All reports'}</a></nav>${navigation}</div><a href="/issues?id=${r.id}#issue">View issue</a>
 ${saved === 'note' ? `<p class="banner" role="status">${r.human_note ? 'Note saved.' : 'Note cleared.'}</p>` : saved === st ? `<p class="banner" role="status" data-status="${saved}">Status changed to ${esc(statusLabel[saved])}.</p>` : ''}
 <article>
 <header class="detail-head">
@@ -507,7 +509,7 @@ ${record}
   return shell(`${clean(r.summary).slice(0, 80)} (Papercuts)`, body, dataLabel);
 }
 
-const css = `:root{color-scheme:light dark;--bg:#fafaf9;--surface:#f2f2ef;--ink:#18181b;--muted:#5c5c66;--hairline:#e6e6e2;--hairline-strong:#c9c9c2;--status-new:var(--muted);--status-reviewing:#9a5b00;--status-resolved:#18634b;--regressed:#b42331;--focus:#1d4ed8;
+const css = issueCss + `:root{color-scheme:light dark;--bg:#fafaf9;--surface:#f2f2ef;--ink:#18181b;--muted:#5c5c66;--hairline:#e6e6e2;--hairline-strong:#c9c9c2;--status-new:var(--muted);--status-reviewing:#9a5b00;--status-resolved:#18634b;--regressed:#b42331;--focus:#1d4ed8;
 --sans:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif;--mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
 @media (prefers-color-scheme:dark){:root{--bg:#131315;--surface:#1c1c20;--ink:#ececef;--muted:#9898a3;--hairline:#27272c;--hairline-strong:#3d3d45;--status-new:var(--muted);--status-reviewing:#eab308;--status-resolved:#34d399;--regressed:#ff928e;--focus:#7aa2ff}}
 *{box-sizing:border-box}
@@ -519,6 +521,7 @@ a{color:inherit;text-underline-offset:.22em}
 .wrap{max-width:48rem;margin:0 auto;padding:0 clamp(1.25rem,4vw,2.25rem)}
 .top{padding:clamp(1.5rem,3.5vw,2.25rem) 0 1.25rem;display:flex;flex-wrap:wrap;align-items:baseline;justify-content:space-between;gap:.2rem 1.25rem}
 .mark{font:italic 700 1.4rem/1.15 "Iowan Old Style",Palatino,Georgia,serif;letter-spacing:-.015em;text-decoration:none}
+.brand-nav{display:flex;align-items:center;gap:1.4rem}
 .mark:hover{opacity:.72}
 .tag{margin:0;color:var(--muted);font-size:.85rem}
 main{padding:1.25rem 0 3.5rem;min-height:66vh}
@@ -818,8 +821,12 @@ export async function startDashboard(options: DashboardOptions): Promise<Dashboa
     const method = req.method ?? 'GET';
     const url = new URL(req.url ?? '/', `http://${host}`);
     const path = url.pathname;
-    const reportMatch = /^\/reports\/([^/]+)(\/status|\/note|\/review)?$/.exec(path);
+    const reportMatch = /^\/reports\/([^/]+)(\/status|\/note|\/review|\/issue)?$/.exec(path);
 
+    if (path === '/issues') {
+      if (method !== 'GET' && method !== 'HEAD') return fail(req, res, 405, 'Method not allowed', 'Use GET.');
+      return send(req, res, 200, shell('Issues · Papercuts', issueView(store.issues(), url.searchParams, csrf, text, when), dataLabel, false));
+    }
     if (path === '/assets/dashboard.js') {
       if (method !== 'GET' && method !== 'HEAD') return fail(req, res, 405, 'Method not allowed', 'This address only supports reading.', { Allow: 'GET, HEAD' });
       return send(req, res, 200, client, 'text/javascript; charset=utf-8');
@@ -904,12 +911,27 @@ export async function startDashboard(options: DashboardOptions): Promise<Dashboa
       if (!/^application\/x-www-form-urlencoded(?:\s*;|$)/i.test(req.headers['content-type'] ?? '')) return fail(req, res, 415, 'Unsupported request', 'Use the form on the report page.');
       const declared = Number(req.headers['content-length'] ?? 0);
       // A form-encoded Unicode code point can take up to 12 bytes, plus the token and keys.
-      const maxBody = action === '/review' ? MAX_NOTE * 24 + 512 : action === '/note' ? MAX_NOTE * 12 + 128 : MAX_BODY;
+      const maxBody = action === '/review' ? MAX_NOTE * 24 + 512 : (action === '/note' || action === '/issue') ? MAX_NOTE * 12 + 128 : MAX_BODY;
       const raw = Number.isFinite(declared) && declared <= maxBody ? await readBody(req, maxBody) : null;
       if (raw === null) return fail(req, res, 413, 'Request too large', 'Use the form on the report page.', { Connection: 'close' });
       const form = new URLSearchParams(raw);
       const token = form.get('csrf');
       if (token === null || !sameToken(token, csrf)) return refuse('The page was out of date.');
+      if (action === '/issue') {
+        const expected = form.get('expected') ?? '';
+        const op = form.get('op');
+        const other = form.get('other') ?? '';
+        const comment = form.get('comment')?.trim();
+        const saved = op === 'resolve'
+          ? comment && [...comment].length <= 200 && !/[\p{Cc}\u2028\u2029]/u.test(comment) &&
+            store.resolveIssue(id, { completion_comment: comment }, expected)
+          : isReportId(other) && (op === 'merge' ? store.merge(id, other, expected) : op === 'split' && store.split(id, other, expected));
+        if (!saved) return send(req, res, 409, notice('Issue unchanged',
+          'The reports or their status may have changed. Review the current list and completion comment before confirming again.',
+          dataLabel, `<a class="button" href="/issues?id=${id}#issue">Review current reports</a>`));
+        res.writeHead(303, { ...securityHeaders, Location: `/issues?id=${id}#issue`, 'Content-Length': 0 });
+        return void res.end();
+      }
       if (action === '/review') {
         const status = form.get('status');
         const priorStatus = form.get('priorStatus');
